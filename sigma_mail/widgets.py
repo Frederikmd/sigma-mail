@@ -52,9 +52,11 @@ class MailboxWindow(QMainWindow):
     new_folder_requested = pyqtSignal()
     toggle_read_requested = pyqtSignal()
 
-    def __init__(self) -> None:
+    def __init__(self, *, demo: bool = True) -> None:
         super().__init__()
-        self.setWindowTitle("Σ Mail - Fictional demo")
+        self.setWindowTitle(
+            "Σ Mail - Fictional demo" if demo else "Σ Mail - Gmail Inbox"
+        )
         self.resize(1240, 820)
         self.setMinimumSize(940, 640)
 
@@ -127,14 +129,27 @@ class MailboxWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 2)
         central = QWidget()
+        self._demo = demo
         layout = QVBoxLayout(central)
         layout.setContentsMargins(6, 4, 6, 0)
         self.demo_status = self._plain_label(
             "Demo · No account connected · Changes reset on exit."
+            if demo
+            else "Opening local Inbox cache…"
         )
         layout.addWidget(self.demo_status)
-        layout.addWidget(self._search_controls())
-        layout.addWidget(self._simulation_controls())
+        search_controls = self._search_controls()
+        simulation_controls = self._simulation_controls()
+        layout.addWidget(search_controls)
+        layout.addWidget(simulation_controls)
+        if not demo:
+            search_controls.hide()
+            simulation_controls.hide()
+            self.new_action.setVisible(False)
+            self.new_action.setEnabled(False)
+            self.new_folder_action.setVisible(False)
+            reading_actions.hide()
+            self.refresh_action.setToolTip("Download the Gmail Inbox over IMAP.")
         layout.addWidget(self.splitter, 1)
         self.setCentralWidget(central)
 
@@ -327,6 +342,15 @@ class MailboxWindow(QMainWindow):
         self.action_status.setText(text)
         self.action_status.setVisible(bool(text))
 
+    def add_connect_action(self) -> QAction:
+        action = QAction("Connect to Gmail", self)
+        toolbar = self.findChild(QToolBar)
+        toolbar.insertAction(self.refresh_action, action)
+        button = toolbar.widgetForAction(action)
+        if isinstance(button, QToolButton):
+            button.setAutoRaise(False)
+        return action
+
     def choose_move_destination(
         self, folders: tuple[Folder, ...], current_folder_id: str | None
     ) -> str | None:
@@ -444,6 +468,8 @@ class MailboxWindow(QMainWindow):
                 status = "[Draft]"
             elif message.is_simulated_submission:
                 status = "[Simulated Sent] " + status
+            elif not message.provider_present:
+                status = "[Cached only]"
             item = QTreeWidgetItem(
                 [
                     f"{status} {message.sender}",
@@ -491,7 +517,9 @@ class MailboxWindow(QMainWindow):
         self.forward_action.setEnabled(False)
         self._show_draft_controls(False)
 
-    def show_message(self, summary: MessageSummary, result: ContentResult) -> None:
+    def show_message(
+        self, summary: MessageSummary, result: ContentResult | None
+    ) -> None:
         if isinstance(result, AvailableContent):
             summary = result.headers
         self.subject.setText(summary.subject or "(No subject)")
@@ -509,8 +537,8 @@ class MailboxWindow(QMainWindow):
             and result.completeness == "complete"
             and not summary.is_draft
         )
-        self.reply_action.setEnabled(can_quote)
-        self.forward_action.setEnabled(can_quote)
+        self.reply_action.setEnabled(self._demo and can_quote)
+        self.forward_action.setEnabled(self._demo and can_quote)
         for action in (self.reply_action, self.forward_action):
             action.setToolTip("Requires a downloaded message with a complete body.")
         self._show_draft_controls(summary.is_draft)
@@ -533,6 +561,12 @@ class MailboxWindow(QMainWindow):
             self.content_state.setText(f"Body unavailable. {result.coverage}")
         elif isinstance(result, StorageFailure):
             self.content_state.setText(f"Storage error: {result.reason}")
+        elif result is None:
+            self.content_state.setText("Loading cached body…")
+        if not summary.provider_present:
+            self.content_state.setText(
+                f"Cached only · No longer in Gmail Inbox. {self.content_state.text()}"
+            )
 
     def _folder_changed(
         self, current: QListWidgetItem | None, previous: QListWidgetItem | None

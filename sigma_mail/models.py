@@ -27,6 +27,7 @@ class MessageSummary:
     references: tuple[str, ...] = ()
     is_draft: bool = False
     is_simulated_submission: bool = False
+    provider_present: bool = True
 
 
 @dataclass(frozen=True)
