@@ -1,0 +1,555 @@
+"""Mailbox presentation: supplied data in, stable IDs out; no storage access."""
+
+from PyQt6.QtCore import Qt, QSignalBlocker, pyqtSignal
+from PyQt6.QtGui import QAction, QCloseEvent
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QHBoxLayout,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QLineEdit,
+    QMainWindow,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .models import (
+    AvailableContent,
+    ContentResult,
+    Folder,
+    MessageSummary,
+    MissingContent,
+    StorageFailure,
+)
+
+
+class MailboxWindow(QMainWindow):
+    folder_selected = pyqtSignal(object)
+    message_selected = pyqtSignal(object)
+    new_requested = pyqtSignal()
+    reply_requested = pyqtSignal()
+    forward_requested = pyqtSignal()
+    edit_draft_requested = pyqtSignal()
+    search_requested = pyqtSignal(str)
+    clear_search_requested = pyqtSignal()
+    simulation_changed = pyqtSignal(bool)
+    close_requested = pyqtSignal(object)
+    move_requested = pyqtSignal()
+    delete_requested = pyqtSignal()
+    new_folder_requested = pyqtSignal()
+    toggle_read_requested = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Σ Mail - Fictional demo")
+        self.resize(1240, 820)
+        self.setMinimumSize(940, 640)
+
+        self.folders = QListWidget()
+        self.folders.setAccessibleName("Folders")
+        self.folders.setMinimumWidth(130)
+        self.folders.currentItemChanged.connect(self._folder_changed)
+
+        self.messages = QTreeWidget()
+        self.messages.setAccessibleName("Messages")
+        self.messages.setHeaderLabels(["Sender / status", "Subject", "Date"])
+        self.messages.setRootIsDecorated(False)
+        self.messages.setItemsExpandable(False)
+        self.messages.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.messages.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.messages.setAllColumnsShowFocus(True)
+        self.messages.setAlternatingRowColors(True)
+        self.messages.setMinimumWidth(290)
+        self.messages.setColumnWidth(0, 155)
+        self.messages.setColumnWidth(1, 175)
+        self.messages.header().setStretchLastSection(False)
+        self.messages.header().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.messages.currentItemChanged.connect(self._message_changed)
+        self.messages.itemDoubleClicked.connect(
+            lambda item, column: self.edit_draft_requested.emit()
+        )
+
+        self.list_state = self._plain_label("")
+        self._unselected_list_state = ""
+        self.messages.itemSelectionChanged.connect(self._update_message_list_state)
+        self.subject = self._plain_label("No message selected")
+        subject_font = self.subject.font()
+        subject_font.setPointSize(14)
+        subject_font.setBold(True)
+        self.subject.setFont(subject_font)
+        self.headers = self._plain_label("")
+        self.content_state = self._plain_label("")
+        self.body = QPlainTextEdit()
+        self.body.setAccessibleName("Message body")
+        self.body.setReadOnly(True)
+        self.body.setTabChangesFocus(True)
+        self.body.setMinimumWidth(280)
+
+        self._add_actions()
+        new_folder_button = self._action_button(self.new_folder_action)
+        folder_pane = self._pane(
+            "Folders", self.folders, heading_control=new_folder_button
+        )
+        message_pane = self._pane("Messages", self.list_state, self.messages)
+        reading_actions = self._reading_controls()
+        reading_pane = self._pane(
+            "Reading pane",
+            self.subject,
+            self.headers,
+            self.content_state,
+            self.body,
+            reading_actions,
+        )
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(7)
+        self.splitter.addWidget(folder_pane)
+        self.splitter.addWidget(message_pane)
+        self.splitter.addWidget(reading_pane)
+        self.splitter.setSizes([170, 460, 590])
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 2)
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(6, 4, 6, 0)
+        self.demo_status = self._plain_label(
+            "Demo · No account connected · Changes reset on exit."
+        )
+        layout.addWidget(self.demo_status)
+        layout.addWidget(self._search_controls())
+        layout.addWidget(self._simulation_controls())
+        layout.addWidget(self.splitter, 1)
+        self.setCentralWidget(central)
+
+        self.statusBar().setSizeGripEnabled(True)
+        self.action_status = self._plain_label("")
+        self.statusBar().addWidget(self.action_status, 1)
+        self.action_status.hide()
+        self.setStyleSheet(
+            "QListWidget:focus, QTreeWidget:focus, QPlainTextEdit:focus "
+            "{ border: 2px solid #365779; }"
+            "QListWidget::item, QTreeWidget::item { padding: 7px 3px; }"
+        )
+        QWidget.setTabOrder(self.folders, self.messages)
+        QWidget.setTabOrder(self.messages, self.body)
+        reading_tab_order = (
+            self.body,
+            *self.message_action_buttons,
+            self.open_draft_button,
+            self.search_input,
+        )
+        for first, second in zip(reading_tab_order, reading_tab_order[1:]):
+            QWidget.setTabOrder(first, second)
+        QWidget.setTabOrder(self.search_input, self.search_button)
+        QWidget.setTabOrder(self.search_button, self.clear_search_button)
+        QWidget.setTabOrder(self.clear_search_button, self.simulation)
+        QWidget.setTabOrder(self.simulation, new_folder_button)
+        QWidget.setTabOrder(new_folder_button, self.folders)
+        self.show_no_selection()
+        self.show_simulation(False)
+
+    def _add_actions(self) -> None:
+        toolbar = QToolBar("Mail actions")
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+        self.new_action = toolbar.addAction("Write email")
+        self.new_action.setShortcut("Ctrl+N")
+        self.new_action.triggered.connect(lambda: self.new_requested.emit())
+        self.refresh_action = toolbar.addAction("Refresh")
+        self.refresh_action.setEnabled(False)
+        self.refresh_action.setToolTip(
+            "Real refresh is not implemented; no account connected."
+        )
+        for action in (self.new_action, self.refresh_action):
+            button = toolbar.widgetForAction(action)
+            if isinstance(button, QToolButton):
+                button.setAutoRaise(False)
+
+        self.reply_action = QAction("Reply", self)
+        self.reply_action.triggered.connect(lambda: self.reply_requested.emit())
+        self.forward_action = QAction("Forward", self)
+        self.forward_action.triggered.connect(lambda: self.forward_requested.emit())
+        self.edit_draft_action = QAction("Open draft", self)
+        self.edit_draft_action.triggered.connect(
+            lambda: self.edit_draft_requested.emit()
+        )
+        self.move_action = QAction("Move", self)
+        self.move_action.triggered.connect(lambda: self.move_requested.emit())
+        self.delete_action = QAction("Delete to Trash", self)
+        self.delete_action.triggered.connect(lambda: self.delete_requested.emit())
+        self.new_folder_action = QAction("New folder", self)
+        self.new_folder_action.triggered.connect(
+            lambda: self.new_folder_requested.emit()
+        )
+        self.mark_read_action = QAction("Mark read", self)
+        self.mark_read_action.triggered.connect(
+            lambda: self.toggle_read_requested.emit()
+        )
+        self.provider_actions = [
+            self.refresh_action,
+            self.move_action,
+            self.delete_action,
+            self.new_folder_action,
+            self.mark_read_action,
+        ]
+        self.set_mailbox_actions(False, False, False, False)
+
+    @staticmethod
+    def _action_button(action: QAction) -> QToolButton:
+        button = QToolButton()
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        button.setAutoRaise(False)
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.setDefaultAction(action)
+        return button
+
+    def _reading_controls(self) -> QWidget:
+        panel = QWidget()
+        layout = QHBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.message_action_buttons = tuple(
+            self._action_button(action)
+            for action in (
+                self.reply_action,
+                self.forward_action,
+                self.mark_read_action,
+                self.move_action,
+                self.delete_action,
+            )
+        )
+        self.open_draft_button = self._action_button(self.edit_draft_action)
+        for button in (*self.message_action_buttons, self.open_draft_button):
+            layout.addWidget(button)
+        layout.addStretch()
+        return panel
+
+    def _show_draft_controls(self, is_draft: bool) -> None:
+        self.edit_draft_action.setEnabled(is_draft)
+        self.open_draft_button.setVisible(is_draft)
+        for button in self.message_action_buttons:
+            button.setVisible(not is_draft)
+
+    def _search_controls(self) -> QWidget:
+        panel = QWidget()
+        layout = QHBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        label = QLabel("Search mail")
+        self.search_input = QLineEdit()
+        self.search_input.setAccessibleName("Search mail")
+        self.search_input.setPlaceholderText("Search downloaded mail")
+        self.search_input.setToolTip(
+            "Case-insensitive literal search of downloaded headers and available bodies.\n"
+            "Includes simulated Sent copies. Excludes drafts. No advanced syntax or regex."
+        )
+        label.setToolTip(self.search_input.toolTip())
+        label.setBuddy(self.search_input)
+        self.search_button = QPushButton("Search")
+        self.search_button.clicked.connect(self._request_search)
+        self.search_input.returnPressed.connect(self._request_search)
+        self.clear_search_button = QPushButton("Clear")
+        self.clear_search_button.clicked.connect(
+            lambda: self.clear_search_requested.emit()
+        )
+        layout.addWidget(label)
+        layout.addWidget(self.search_input, 1)
+        layout.addWidget(self.search_button)
+        layout.addWidget(self.clear_search_button)
+        return panel
+
+    def _simulation_controls(self) -> QWidget:
+        panel = QWidget()
+        layout = QHBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        label = QLabel("Connection preview")
+        self.simulation = QComboBox()
+        self.simulation.setAccessibleName("Connection preview")
+        self.simulation.addItem("Simulated online", False)
+        self.simulation.addItem("Simulated offline", True)
+        label.setBuddy(self.simulation)
+        self.simulation.currentIndexChanged.connect(
+            lambda index: self.simulation_changed.emit(self.simulation.itemData(index))
+        )
+        self.simulation_status = self._plain_label(
+            "Offline: You can read downloaded mail and edit drafts. "
+            "Sending and folder changes require a connection."
+        )
+        layout.addWidget(label)
+        layout.addWidget(self.simulation)
+        layout.addWidget(self.simulation_status, 1)
+        layout.addStretch()
+        return panel
+
+    def show_simulation(self, offline: bool) -> None:
+        self.simulation_status.setVisible(offline)
+
+    def set_mailbox_actions(
+        self, online: bool, ordinary_selected: bool, can_trash: bool, is_read: bool
+    ) -> None:
+        self.new_folder_action.setEnabled(online)
+        self.move_action.setEnabled(online and ordinary_selected)
+        self.mark_read_action.setEnabled(online and ordinary_selected)
+        self.delete_action.setEnabled(online and ordinary_selected and can_trash)
+        self.mark_read_action.setText("Mark unread" if is_read else "Mark read")
+        for action in (
+            self.move_action,
+            self.delete_action,
+            self.new_folder_action,
+            self.mark_read_action,
+        ):
+            action.setToolTip(
+                "Simulated action; changes last for this session only."
+                if online
+                else "Requires simulated online mode."
+            )
+        if online and ordinary_selected and not can_trash:
+            self.delete_action.setToolTip(
+                "Already in Trash. Permanent deletion is unavailable."
+            )
+
+    def show_action_status(self, text: str) -> None:
+        self.action_status.setText(text)
+        self.action_status.setVisible(bool(text))
+
+    def choose_move_destination(
+        self, folders: tuple[Folder, ...], current_folder_id: str | None
+    ) -> str | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Move message (simulated)")
+        layout = QVBoxLayout(dialog)
+        label = self._plain_label(
+            "Choose a destination folder. Drafts is not a destination."
+        )
+        layout.addWidget(label)
+        choice = QComboBox()
+        choice.setAccessibleName("Destination folder")
+        for folder in folders:
+            choice.addItem(folder.name, folder.id)
+        index = choice.findData(current_folder_id)
+        if index >= 0:
+            choice.setCurrentIndex(index)
+        layout.addWidget(choice)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return choice.currentData()
+        return None
+
+    def prompt_folder_name(self) -> str | None:
+        name, accepted = QInputDialog.getText(
+            self, "New folder (simulated)", "Flat folder name:"
+        )
+        return name if accepted else None
+
+    def _request_search(self) -> None:
+        self.search_requested.emit(self.search_input.text())
+
+    def show_search_results(
+        self, messages: tuple[MessageSummary, ...], query: str
+    ) -> None:
+        with QSignalBlocker(self.folders):
+            self.folders.setCurrentRow(-1)
+        self.show_messages(messages, False, query=query)
+
+    def select_message(self, message_id: str) -> None:
+        for row in range(self.messages.topLevelItemCount()):
+            item = self.messages.topLevelItem(row)
+            if item.data(0, Qt.ItemDataRole.UserRole) == message_id:
+                self.messages.setCurrentItem(item)
+                return
+
+    @staticmethod
+    def _plain_label(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        # Header labels should not insert extra stops into the main tab order.
+        label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        return label
+
+    @staticmethod
+    def _pane(
+        title: str, *widgets: QWidget, heading_control: QWidget | None = None
+    ) -> QWidget:
+        pane = QWidget()
+        layout = QVBoxLayout(pane)
+        heading = QLabel(title)
+        font = heading.font()
+        font.setBold(True)
+        heading.setFont(font)
+        heading_row = QHBoxLayout()
+        heading_row.addWidget(heading, 1)
+        if heading_control is not None:
+            heading_row.addWidget(heading_control)
+        layout.addLayout(heading_row)
+        for widget in widgets:
+            layout.addWidget(widget)
+        return pane
+
+    def show_folders(
+        self,
+        folders: tuple[Folder, ...],
+        counts: dict[str, tuple[int, int]] | None = None,
+    ) -> None:
+        self.folders.clear()
+        for folder in folders:
+            text = folder.name
+            if counts is not None:
+                total, unread = counts[folder.id]
+                text = f"{folder.name} ({total}; {unread} unread)"
+            item = QListWidgetItem(text)
+            item.setToolTip(text)
+            item.setData(Qt.ItemDataRole.UserRole, folder.id)
+            self.folders.addItem(item)
+
+    def select_folder(self, folder_id: str) -> None:
+        for row in range(self.folders.count()):
+            item = self.folders.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == folder_id:
+                self.folders.setCurrentItem(item)
+                return
+
+    def show_messages(
+        self,
+        messages: tuple[MessageSummary, ...],
+        folder_selected: bool,
+        *,
+        query: str | None = None,
+    ) -> None:
+        self.messages.clear()
+        for message in messages:
+            status = "[Read]" if message.is_read else "[Unread]"
+            if message.is_draft:
+                status = "[Draft]"
+            elif message.is_simulated_submission:
+                status = "[Simulated Sent] " + status
+            item = QTreeWidgetItem(
+                [
+                    f"{status} {message.sender}",
+                    message.subject,
+                    message.date.strftime("%d %b %H:%M"),
+                ]
+            )
+            item.setData(0, Qt.ItemDataRole.UserRole, message.id)
+            for column in range(3):
+                item.setToolTip(column, item.text(column))
+            self.messages.addTopLevelItem(item)
+
+        if query is not None and messages:
+            state = f"{len(messages)} results in downloaded mail for “{query}”"
+        elif query is not None:
+            state = f"No results in downloaded mail for “{query}”."
+        elif messages:
+            state = self._message_count_text()
+        elif folder_selected:
+            state = "This folder is empty."
+        else:
+            state = "No folder selected."
+        if messages:
+            state += " · Select one to read"
+        self._unselected_list_state = state
+        self._update_message_list_state()
+
+    def _message_count_text(self) -> str:
+        count = self.messages.topLevelItemCount()
+        noun = "message" if count == 1 else "messages"
+        return f"{count} {noun}"
+
+    def _update_message_list_state(self) -> None:
+        if self.messages.selectedItems():
+            self.list_state.setText(self._message_count_text())
+        else:
+            self.list_state.setText(self._unselected_list_state)
+
+    def show_no_selection(self) -> None:
+        self.subject.setText("No message selected")
+        self.headers.clear()
+        self.content_state.setText("Select a message to display its headers and body.")
+        self.body.clear()
+        self.reply_action.setEnabled(False)
+        self.forward_action.setEnabled(False)
+        self._show_draft_controls(False)
+
+    def show_message(self, summary: MessageSummary, result: ContentResult) -> None:
+        if isinstance(result, AvailableContent):
+            summary = result.headers
+        self.subject.setText(summary.subject or "(No subject)")
+        header_lines = [
+            f"From: {summary.sender}\n" f"To: {', '.join(summary.recipients)}"
+        ]
+        if summary.cc:
+            header_lines.append(f"CC: {', '.join(summary.cc)}")
+        if summary.bcc:
+            header_lines.append(f"BCC: {', '.join(summary.bcc)}")
+        header_lines.append(f"Date: {summary.date.strftime('%d %b %Y, %H:%M %z')}")
+        self.headers.setText("\n".join(header_lines))
+        can_quote = (
+            isinstance(result, AvailableContent)
+            and result.completeness == "complete"
+            and not summary.is_draft
+        )
+        self.reply_action.setEnabled(can_quote)
+        self.forward_action.setEnabled(can_quote)
+        for action in (self.reply_action, self.forward_action):
+            action.setToolTip("Requires a downloaded message with a complete body.")
+        self._show_draft_controls(summary.is_draft)
+        self.body.clear()
+        if isinstance(result, AvailableContent):
+            state = (
+                "Complete content"
+                if result.completeness == "complete"
+                else "Partial content"
+            )
+            if not result.text:
+                state += " · Empty body"
+            self.content_state.setText(state)
+            if summary.is_simulated_submission:
+                self.content_state.setText(
+                    f"{state} · Simulated submission - nothing was sent."
+                )
+            self.body.setPlainText(result.text)
+        elif isinstance(result, MissingContent):
+            self.content_state.setText(f"Body unavailable. {result.coverage}")
+        elif isinstance(result, StorageFailure):
+            self.content_state.setText(f"Storage error: {result.reason}")
+
+    def _folder_changed(
+        self, current: QListWidgetItem | None, previous: QListWidgetItem | None
+    ) -> None:
+        folder_id = None
+        if current is not None:
+            folder_id = current.data(Qt.ItemDataRole.UserRole)
+        self.folder_selected.emit(folder_id)
+
+    def _message_changed(
+        self, current: QTreeWidgetItem | None, previous: QTreeWidgetItem | None
+    ) -> None:
+        message_id = None
+        if current is not None:
+            message_id = current.data(0, Qt.ItemDataRole.UserRole)
+        self.message_selected.emit(message_id)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        event.ignore()
+        self.close_requested.emit(event)
