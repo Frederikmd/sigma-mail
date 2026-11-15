@@ -3,10 +3,17 @@
 import json
 import sqlite3
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import AvailableContent, ContentResult, MessageSummary, MissingContent
+from .models import (
+    AvailableContent,
+    ContentResult,
+    Draft,
+    DraftSaved,
+    MessageSummary,
+    MissingContent,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +27,7 @@ class CachedMessage:
 class InboxSnapshot:
     account: str
     messages: tuple[MessageSummary, ...]
+    drafts: tuple[MessageSummary, ...] = ()
 
 
 class InboxCache:
@@ -40,6 +48,17 @@ class InboxCache:
                     missing_reason TEXT NOT NULL,
                     present INTEGER NOT NULL,
                     PRIMARY KEY (uid_validity, uid)
+                );
+                CREATE TABLE IF NOT EXISTS drafts (
+                    id TEXT PRIMARY KEY,
+                    sender TEXT NOT NULL,
+                    recipient_to TEXT NOT NULL,
+                    cc TEXT NOT NULL,
+                    bcc TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    references_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 CREATE TEMP TABLE IF NOT EXISTS scan_uids (
                     uid INTEGER PRIMARY KEY
@@ -103,7 +122,80 @@ class InboxCache:
         rows = self._db.execute("SELECT headers, present FROM inbox").fetchall()
         messages = [self._summary(headers, present) for headers, present in rows]
         messages.sort(key=lambda message: (message.date, message.id), reverse=True)
-        return InboxSnapshot(self.account, tuple(messages))
+        draft_rows = self._db.execute("""
+            SELECT id, sender, recipient_to, cc, bcc, subject, updated_at
+            FROM drafts ORDER BY updated_at DESC, id
+            """).fetchall()
+        drafts = tuple(
+            MessageSummary(
+                id=draft_id,
+                sender=sender,
+                recipients=(recipient,) if recipient else (),
+                cc=(cc,) if cc else (),
+                bcc=(bcc,) if bcc else (),
+                subject=subject,
+                date=datetime.fromisoformat(updated_at),
+                is_read=True,
+                is_draft=True,
+            )
+            for draft_id, sender, recipient, cc, bcc, subject, updated_at in draft_rows
+        )
+        return InboxSnapshot(self.account, tuple(messages), drafts)
+
+    def save_draft(self, draft: Draft) -> DraftSaved:
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO drafts (
+                    id, sender, recipient_to, cc, bcc, subject, body,
+                    references_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    sender = excluded.sender,
+                    recipient_to = excluded.recipient_to,
+                    cc = excluded.cc,
+                    bcc = excluded.bcc,
+                    subject = excluded.subject,
+                    body = excluded.body,
+                    references_json = excluded.references_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    draft.id,
+                    draft.sender,
+                    draft.to,
+                    draft.cc,
+                    draft.bcc,
+                    draft.subject,
+                    draft.body,
+                    json.dumps(draft.references),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        return DraftSaved(draft.id)
+
+    def read_draft(self, draft_id: str) -> Draft | None:
+        row = self._db.execute(
+            """
+            SELECT id, sender, recipient_to, cc, bcc, subject, body, references_json
+            FROM drafts WHERE id = ?
+            """,
+            (draft_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        draft_id, sender, recipient, cc, bcc, subject, body, references = row
+        return Draft(
+            id=draft_id,
+            sender=sender,
+            to=recipient,
+            cc=cc,
+            bcc=bcc,
+            subject=subject,
+            body=body,
+            references=tuple(json.loads(references)),
+        )
 
     def read_body(self, message_id: str) -> ContentResult:
         uid_validity, uid = map(int, message_id.split(":"))

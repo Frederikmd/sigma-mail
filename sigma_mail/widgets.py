@@ -145,10 +145,8 @@ class MailboxWindow(QMainWindow):
         if not demo:
             search_controls.hide()
             simulation_controls.hide()
-            self.new_action.setVisible(False)
             self.new_action.setEnabled(False)
             self.new_folder_action.setVisible(False)
-            reading_actions.hide()
             self.refresh_action.setToolTip("Download the Gmail Inbox over IMAP.")
         layout.addWidget(self.splitter, 1)
         self.setCentralWidget(central)
@@ -259,7 +257,7 @@ class MailboxWindow(QMainWindow):
         self.edit_draft_action.setEnabled(is_draft)
         self.open_draft_button.setVisible(is_draft)
         for button in self.message_action_buttons:
-            button.setVisible(not is_draft)
+            button.setVisible(self._demo and not is_draft)
 
     def _search_controls(self) -> QWidget:
         panel = QWidget()

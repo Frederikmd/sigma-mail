@@ -10,7 +10,7 @@ from threading import Event
 
 from .gmail_imap import Access, CredentialStore, GmailInbox, RefreshError
 from .inbox_cache import InboxCache, InboxSnapshot
-from .models import ContentResult, StorageFailure
+from .models import ContentResult, Draft, DraftSaved, StorageFailure
 
 
 class InboxService:
@@ -35,6 +35,24 @@ class InboxService:
 
     def snapshot(self) -> Future[InboxSnapshot]:
         return self._storage.submit(lambda: self._cache().snapshot())
+
+    def read_draft(self, draft_id: str) -> Future[Draft | None | StorageFailure]:
+        def read() -> Draft | None | StorageFailure:
+            try:
+                return self._cache().read_draft(draft_id)
+            except (OSError, sqlite3.Error, ValueError):
+                return StorageFailure("Could not read the draft from local storage.")
+
+        return self._storage.submit(read)
+
+    def save_draft(self, draft: Draft) -> Future[DraftSaved | StorageFailure]:
+        def save() -> DraftSaved | StorageFailure:
+            try:
+                return self._cache().save_draft(draft)
+            except (OSError, sqlite3.Error, ValueError):
+                return StorageFailure("Could not write the draft to local storage.")
+
+        return self._storage.submit(save)
 
     def read_body(self, message_id: str) -> Future[ContentResult]:
         def read() -> ContentResult:

@@ -28,16 +28,20 @@ class ComposerWindow(QWidget):
     close_requested = pyqtSignal(object)
     closed = pyqtSignal()
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, *, demo: bool = True) -> None:
         super().__init__(parent, Qt.WindowType.Window)
+        self._demo = demo
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("Write email - Temporary demo draft[*]")
+        title = "Write email - Temporary demo draft[*]" if demo else "Local draft[*]"
+        self.setWindowTitle(title)
         self.resize(760, 710)
         self.setMinimumSize(620, 590)
         layout = QVBoxLayout(self)
         self.notice = QLabel(
             "Demo - fictional data; no account connected.\n"
             "Temporary draft: saved only until this application closes."
+            if demo
+            else "This draft is stored on this device and can be edited offline."
         )
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -85,7 +89,9 @@ class ComposerWindow(QWidget):
         layout.addWidget(body_label)
         layout.addWidget(self.body_field, 1)
 
-        template_row = QHBoxLayout()
+        template_panel = QWidget()
+        template_row = QHBoxLayout(template_panel)
+        template_row.setContentsMargins(0, 0, 0, 0)
         template_label = QLabel("&Template:")
         self.templates = QComboBox()
         self.templates.setAccessibleName("Template")
@@ -95,7 +101,7 @@ class ComposerWindow(QWidget):
         template_row.addWidget(template_label)
         template_row.addWidget(self.templates, 1)
         template_row.addWidget(self.apply_button)
-        layout.addLayout(template_row)
+        layout.addWidget(template_panel)
 
         self.save_status = QLabel()
         self.save_status.setWordWrap(True)
@@ -113,6 +119,10 @@ class ComposerWindow(QWidget):
         buttons.addWidget(self.save_button)
         buttons.addWidget(self.close_button)
         layout.addLayout(buttons)
+        if not demo:
+            template_panel.hide()
+            self.send_button.hide()
+            self.mode_status.hide()
         self.setStyleSheet(
             "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus "
             "{ border: 2px solid #365779; }"
@@ -206,11 +216,19 @@ class ComposerWindow(QWidget):
         return dialog.clickedButton() is replace_button
 
     def ask_close_choice(self) -> QMessageBox.StandardButton:
+        if self._demo:
+            title = "Save temporary draft?"
+            message = (
+                "Save changes for this application session before closing?\n"
+                "Saved drafts also disappear when the application closes."
+            )
+        else:
+            title = "Save local draft?"
+            message = "Save your changes to this device before closing?"
         return QMessageBox.question(
             self,
-            "Save temporary draft?",
-            "Save changes for this application session before closing?\n"
-            "Saved drafts also disappear when the application closes.",
+            title,
+            message,
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,
