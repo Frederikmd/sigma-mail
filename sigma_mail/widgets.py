@@ -463,7 +463,7 @@ class MailboxWindow(QMainWindow):
         for message in messages:
             status = "[Read]" if message.is_read else "[Unread]"
             if message.is_draft:
-                status = "[Draft]"
+                status = "[Outcome unknown]" if message.submission_locked else "[Draft]"
             elif message.is_simulated_submission:
                 status = "[Simulated Sent] " + status
             elif not message.provider_present:

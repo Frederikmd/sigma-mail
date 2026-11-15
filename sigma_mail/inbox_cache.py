@@ -13,6 +13,7 @@ from .models import (
     DraftSaved,
     MessageSummary,
     MissingContent,
+    Submission,
 )
 
 
@@ -28,6 +29,15 @@ class InboxSnapshot:
     account: str
     messages: tuple[MessageSummary, ...]
     drafts: tuple[MessageSummary, ...] = ()
+    sent: tuple[MessageSummary, ...] = ()
+
+
+class DraftConflict(Exception):
+    """The draft has changed or its submission prevents another write."""
+
+
+class SubmissionBlocked(DraftConflict):
+    """The draft already has a submission that cannot be retried."""
 
 
 class InboxCache:
@@ -60,6 +70,16 @@ class InboxCache:
                     references_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS submissions (
+                    id TEXT PRIMARY KEY,
+                    draft_id TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (
+                        state IN ('pending', 'accepted', 'failed', 'uncertain')
+                    ),
+                    updated_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS one_active_submission
+                ON submissions (draft_id) WHERE state != 'failed';
                 CREATE TEMP TABLE IF NOT EXISTS scan_uids (
                     uid INTEGER PRIMARY KEY
                 );
@@ -123,11 +143,25 @@ class InboxCache:
         messages = [self._summary(headers, present) for headers, present in rows]
         messages.sort(key=lambda message: (message.date, message.id), reverse=True)
         draft_rows = self._db.execute("""
-            SELECT id, sender, recipient_to, cc, bcc, subject, updated_at
-            FROM drafts ORDER BY updated_at DESC, id
+            SELECT d.id, d.sender, d.recipient_to, d.cc, d.bcc, d.subject,
+                   COALESCE(s.updated_at, d.updated_at), s.state
+            FROM drafts AS d
+            LEFT JOIN submissions AS s ON s.draft_id = d.id AND s.state != 'failed'
+            ORDER BY COALESCE(s.updated_at, d.updated_at) DESC, d.id
             """).fetchall()
-        drafts = tuple(
-            MessageSummary(
+        drafts = []
+        sent = []
+        for (
+            draft_id,
+            sender,
+            recipient,
+            cc,
+            bcc,
+            subject,
+            updated_at,
+            state,
+        ) in draft_rows:
+            summary = MessageSummary(
                 id=draft_id,
                 sender=sender,
                 recipients=(recipient,) if recipient else (),
@@ -136,16 +170,75 @@ class InboxCache:
                 subject=subject,
                 date=datetime.fromisoformat(updated_at),
                 is_read=True,
-                is_draft=True,
+                is_draft=state != "accepted",
+                submission_locked=state in ("pending", "uncertain"),
             )
-            for draft_id, sender, recipient, cc, bcc, subject, updated_at in draft_rows
-        )
-        return InboxSnapshot(self.account, tuple(messages), drafts)
+            if state == "accepted":
+                sent.append(summary)
+            else:
+                drafts.append(summary)
+        return InboxSnapshot(self.account, tuple(messages), tuple(drafts), tuple(sent))
 
     def save_draft(self, draft: Draft) -> DraftSaved:
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._require_unlocked(draft.id)
+            self._write_draft(draft)
+        return DraftSaved(draft.id)
+
+    def save_for_send(self, draft: Draft, previous: Draft | None) -> None:
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._require_unlocked(draft.id)
+            if self.read_draft(draft.id) != previous:
+                raise DraftConflict(
+                    "Draft changed on disk. Reopen the saved draft before sending."
+                )
+            self._write_draft(draft)
+
+    def begin_submission(self, attempt_id: str, draft: Draft) -> None:
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._require_unlocked(draft.id)
+            if self.read_draft(draft.id) != draft:
+                raise DraftConflict(
+                    "Draft changed before submission. Reopen it and review."
+                )
             self._db.execute(
+                "INSERT INTO submissions VALUES (?, ?, 'pending', ?)",
+                (attempt_id, draft.id, datetime.now(timezone.utc).isoformat()),
+            )
+
+    def record_submission(self, attempt_id: str, result: Submission) -> None:
+        with self._db:
+            updated = self._db.execute(
                 """
+                UPDATE submissions SET state = ?, updated_at = ?
+                WHERE id = ? AND state = 'pending'
+                """,
+                (result.state, datetime.now(timezone.utc).isoformat(), attempt_id),
+            )
+            if updated.rowcount != 1:
+                raise sqlite3.IntegrityError("Pending submission is missing.")
+
+    def _require_unlocked(self, draft_id: str) -> None:
+        state = self._db.execute(
+            "SELECT state FROM submissions WHERE draft_id = ? AND state != 'failed'",
+            (draft_id,),
+        ).fetchone()
+        if state is None:
+            return
+        if state[0] == "accepted":
+            raise SubmissionBlocked(
+                "Gmail already accepted this submission. Check Sent."
+            )
+        raise SubmissionBlocked(
+            "Submission outcome unknown. Check Gmail Sent before sending again."
+        )
+
+    def _write_draft(self, draft: Draft) -> None:
+        self._db.execute(
+            """
                 INSERT INTO drafts (
                     id, sender, recipient_to, cc, bcc, subject, body,
                     references_json, updated_at
@@ -161,19 +254,18 @@ class InboxCache:
                     references_json = excluded.references_json,
                     updated_at = excluded.updated_at
                 """,
-                (
-                    draft.id,
-                    draft.sender,
-                    draft.to,
-                    draft.cc,
-                    draft.bcc,
-                    draft.subject,
-                    draft.body,
-                    json.dumps(draft.references),
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
-        return DraftSaved(draft.id)
+            (
+                draft.id,
+                draft.sender,
+                draft.to,
+                draft.cc,
+                draft.bcc,
+                draft.subject,
+                draft.body,
+                json.dumps(draft.references),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
 
     def read_draft(self, draft_id: str) -> Draft | None:
         row = self._db.execute(

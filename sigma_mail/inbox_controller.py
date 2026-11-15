@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QFormLayout, Q
 from .composer import ComposerWindow
 from .composer_controller import prepare_draft
 from .gmail_imap import Access
+from .gmail_smtp import UNCERTAIN_MESSAGE
 from .inbox_cache import InboxSnapshot
 from .inbox_service import InboxService
 from .local_draft_controller import LocalDraftController
@@ -166,20 +167,26 @@ class InboxController(QObject):
     def _render_folders(self) -> None:
         messages = self._snapshot.messages
         drafts = self._snapshot.drafts
+        sent = self._snapshot.sent
         counts = {
             "inbox": (len(messages), sum(not mail.is_read for mail in messages)),
             "drafts": (len(drafts), 0),
+            "sent": (len(sent), 0),
         }
         with QSignalBlocker(self._window.folders):
             self._window.show_folders(
-                (Folder("inbox", "Inbox"), Folder("drafts", "Drafts", role="drafts")),
+                (
+                    Folder("inbox", "Inbox"),
+                    Folder("drafts", "Drafts", role="drafts"),
+                    Folder("sent", "Sent (local)", role="sent"),
+                ),
                 counts,
             )
             self._window.select_folder(self._folder_id)
         self._render_messages(keep_selection=True)
 
     def _select_folder(self, folder_id: str | None) -> None:
-        if folder_id in ("inbox", "drafts"):
+        if folder_id in ("inbox", "drafts", "sent"):
             self._folder_id = folder_id
             self._render_messages(keep_selection=False)
 
@@ -187,6 +194,8 @@ class InboxController(QObject):
         messages = self._snapshot.messages
         if self._folder_id == "drafts":
             messages = self._snapshot.drafts
+        elif self._folder_id == "sent":
+            messages = self._snapshot.sent
         selected = self._window.messages.selectedItems()
         selected_id = (
             selected[0].data(0, Qt.ItemDataRole.UserRole)
@@ -212,7 +221,7 @@ class InboxController(QObject):
         if message is None:
             return
         self._window.show_message(message, None)
-        if message.is_draft:
+        if message.is_draft or self._folder_id == "sent":
             self._window.edit_draft_action.setEnabled(False)
             future = self._service.read_draft(message_id)
             future.add_done_callback(
@@ -245,8 +254,13 @@ class InboxController(QObject):
         except Exception:
             draft = StorageFailure("Could not read the draft from local storage.")
         if isinstance(draft, Draft):
-            self._selected_draft = draft
+            if summary.is_draft:
+                self._selected_draft = draft
             self._window.show_message(summary, AvailableContent(summary, draft.body))
+            if summary.submission_locked:
+                self._window.content_state.setText(UNCERTAIN_MESSAGE)
+            elif self._folder_id == "sent":
+                self._window.content_state.setText("Gmail accepted the submission.")
             return
         result = draft or MissingContent("The draft is missing from local storage.")
         self._window.show_message(summary, result)
@@ -257,16 +271,21 @@ class InboxController(QObject):
 
     def open_selected_draft(self) -> None:
         if self._selected_draft is not None:
-            self._open_editor(self._selected_draft, saved=True)
+            summary = self._messages[self._selected_draft.id]
+            self._open_editor(
+                self._selected_draft, saved=True, blocked=summary.submission_locked
+            )
 
-    def _open_editor(self, draft: Draft, *, saved: bool) -> None:
+    def _open_editor(self, draft: Draft, *, saved: bool, blocked: bool = False) -> None:
         editor = self._editors.get(draft.id)
         if editor is not None:
             editor.window.raise_()
             editor.window.activateWindow()
             return
         window = ComposerWindow(self._window, demo=False)
-        editor = LocalDraftController(self._service, window, draft, saved=saved)
+        editor = LocalDraftController(
+            self._service, window, draft, saved=saved, blocked=blocked
+        )
         self._editors[draft.id] = editor
         editor.saved.connect(self.start)
         editor.close_aborted.connect(lambda: self._abort_waiting_for_editor(draft.id))

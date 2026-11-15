@@ -5,6 +5,10 @@ read-only IMAP with TLS and saves headers and supported plain-text bodies in SQL
 The app opens the local Inbox and saved drafts on startup, including when the
 network is unavailable.
 
+The composer can also submit through Gmail SMTP over TLS. Gmail acceptance adds
+the submitted snapshot to **Sent (local)**. Gmail webmail shows the provider's Sent
+folder. Delivery is checked in the recipient's mailbox.
+
 ## Start in Windows PowerShell
 
 Install Python 3.11, then run these commands from the repository root.
@@ -43,6 +47,29 @@ py -3.11 -m venv .venv
 
 These steps cover offline reading and draft persistence. The full TP-02 case also
 checks folder changes and reconnection.
+
+## Check Gmail sending
+
+Connect the client to a dedicated Gmail test account A using its app password.
+Open a second account B in Gmail webmail. Confirm B can receive mail from A.
+
+1. **TP-01**. In **Write email**, enter `james.com` in **To**, leave **CC** and
+   **BCC** empty, enter `TP-01 Draft` as the subject and `Keep this text.` as the
+   body. Click **Send**. Check that the invalid recipient is highlighted, the
+   composer stays open with every field intact, and **Sent (local)** gains no entry.
+2. **TP-03**. In a new composer, address B and use a unique subject such as
+   `TP-03 Round trip <tag>` and body `Outbound <tag>`. Click **Send** once.
+   Check the Gmail acceptance status and the matching entry in **Sent (local)**.
+   In B's webmail, open the message and check sender, subject and body.
+3. In B's webmail, reply once with `Reply <tag>`. In Σ Mail, select **Refresh**,
+   open **Inbox**, and verify the matching reply from B appears once. Refresh
+   again and verify it still appears exactly once.
+
+If the composer reports a rejection, correct the issue before sending again.
+If it reports **Submission outcome unknown**, check Gmail Sent and the recipient
+mailbox before deciding what to do. That draft remains locked across restart.
+Any deliberate resend after review requires composing a new message. The client
+makes one submission per attempt and never replays an uncertain attempt.
 
 The default SQLite cache is in the Windows local application data directory for
 Σ Mail. Each cache file belongs to one account. Use

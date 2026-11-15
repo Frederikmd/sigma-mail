@@ -108,7 +108,7 @@ class ComposerWindow(QWidget):
         self.save_status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.save_status)
         buttons = QHBoxLayout()
-        self.send_button = QPushButton("Send (simulated)")
+        self.send_button = QPushButton("Send (simulated)" if demo else "Send")
         self.send_button.clicked.connect(lambda: self.send_requested.emit())
         self.save_button = QPushButton("Save draft")
         self.save_button.clicked.connect(lambda: self.save_requested.emit())
@@ -121,7 +121,6 @@ class ComposerWindow(QWidget):
         layout.addLayout(buttons)
         if not demo:
             template_panel.hide()
-            self.send_button.hide()
             self.mode_status.hide()
         self.setStyleSheet(
             "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus "
@@ -177,6 +176,11 @@ class ComposerWindow(QWidget):
         self.send_button.setEnabled(available)
         self.send_button.setToolTip(reason)
 
+    def set_fields_read_only(self, read_only: bool) -> None:
+        for field in (self.to_field, self.cc_field, self.bcc_field, self.subject_field):
+            field.setReadOnly(read_only)
+        self.body_field.setReadOnly(read_only)
+
     def clear_field_errors(self) -> None:
         for error in self.field_errors.values():
             error.clear()
@@ -195,9 +199,7 @@ class ComposerWindow(QWidget):
             "Demo - fictional data; no account connected.\n"
             "Temporary simulated Sent copy: resets when this application closes."
         )
-        for field in (self.to_field, self.cc_field, self.bcc_field, self.subject_field):
-            field.setReadOnly(True)
-        self.body_field.setReadOnly(True)
+        self.set_fields_read_only(True)
         self.save_button.setEnabled(False)
         self.templates.setEnabled(False)
         self.apply_button.setEnabled(False)

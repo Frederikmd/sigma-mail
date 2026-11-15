@@ -5,12 +5,23 @@ import sqlite3
 import ssl
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from uuid import uuid4
 
 from .gmail_imap import Access, CredentialStore, GmailInbox, RefreshError
-from .inbox_cache import InboxCache, InboxSnapshot
-from .models import ContentResult, Draft, DraftSaved, StorageFailure
+from .gmail_smtp import (
+    SMTPPreflightError,
+    UNCERTAIN_MESSAGE,
+    gmail_session,
+    prepare_message,
+    submit,
+)
+from .inbox_cache import DraftConflict, InboxCache, InboxSnapshot, SubmissionBlocked
+from .models import ContentResult, Draft, DraftSaved, FieldError, SendResult
+from .models import StorageFailure, Submission
+from .validation import validate_submission
 
 
 class InboxService:
@@ -23,6 +34,7 @@ class InboxService:
         self._connect = connect
         self._credentials = CredentialStore()
         self._network = ThreadPoolExecutor(max_workers=1, thread_name_prefix="imap")
+        self._smtp = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smtp")
         self._storage = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
         self._repository: InboxCache | None = None
         self._session_access = Access("")
@@ -49,10 +61,86 @@ class InboxService:
         def save() -> DraftSaved | StorageFailure:
             try:
                 return self._cache().save_draft(draft)
+            except DraftConflict as error:
+                return StorageFailure(str(error))
             except (OSError, sqlite3.Error, ValueError):
                 return StorageFailure("Could not write the draft to local storage.")
 
         return self._storage.submit(save)
+
+    def send_draft(
+        self, draft: Draft, previous: Draft | None
+    ) -> Future[SendResult | FieldError]:
+        return self._smtp.submit(self._send_draft, draft, previous)
+
+    def _send_draft(
+        self, draft: Draft, previous: Draft | None
+    ) -> SendResult | FieldError:
+        recipients = validate_submission(draft)
+        if isinstance(recipients, FieldError):
+            return recipients
+        saved = None
+        attempt_id = str(uuid4())
+        try:
+            account = self._storage.submit(lambda: self._cache().account).result()
+            if not account:
+                return SendResult(
+                    error="Connect to Gmail from the mailbox before sending."
+                )
+            draft = replace(draft, sender=account)
+            self._storage.submit(
+                lambda: self._cache().save_for_send(draft, previous)
+            ).result()
+            saved = draft
+            addresses, data = prepare_message(account, draft, recipients)
+            try:
+                password = self._password_for(Access(account))
+            except RefreshError as error:
+                return SendResult(error=str(error), saved_draft=saved)
+            if not password:
+                return SendResult(
+                    error="Select Connect to Gmail and enter an app password.",
+                    saved_draft=saved,
+                )
+            with gmail_session(account, password) as session:
+                self._storage.submit(
+                    lambda: self._cache().begin_submission(attempt_id, draft)
+                ).result()
+                try:
+                    outcome = submit(session, account, addresses, data)
+                except Exception:
+                    outcome = Submission("uncertain", UNCERTAIN_MESSAGE)
+        except SubmissionBlocked as error:
+            return SendResult(error=str(error), saved_draft=saved, blocked=True)
+        except DraftConflict as error:
+            return SendResult(error=str(error), saved_draft=saved)
+        except SMTPPreflightError as error:
+            return SendResult(error=str(error), saved_draft=saved)
+        except (sqlite3.Error, OSError):
+            return SendResult(
+                error="Could not save the submission locally.", saved_draft=saved
+            )
+        except (ValueError, UnicodeError):
+            return SendResult(
+                error="Could not prepare this message for SMTP.", saved_draft=saved
+            )
+
+        try:
+            self._storage.submit(
+                lambda: self._cache().record_submission(attempt_id, outcome)
+            ).result()
+        except (sqlite3.Error, OSError):
+            return SendResult(
+                submission=outcome,
+                error="Could not record the outcome locally. Check Gmail Sent before sending again.",
+                saved_draft=saved,
+                blocked=True,
+            )
+        return SendResult(
+            submission=outcome,
+            saved_draft=saved,
+            blocked=outcome.state != "failed",
+        )
 
     def read_body(self, message_id: str) -> Future[ContentResult]:
         def read() -> ContentResult:
@@ -69,21 +157,25 @@ class InboxService:
         self._cancelled.clear()
         return self._network.submit(self._refresh, access, progress)
 
+    def _password_for(self, access: Access) -> str:
+        if access.password:
+            return access.password
+        session_access = self._session_access
+        if session_access.account == access.account:
+            return session_access.password
+        try:
+            return self._credentials.read(access.account)
+        except Exception:
+            raise RefreshError(
+                "Could not open Windows Credential Locker. Enter an app password."
+            ) from None
+
     def _refresh(self, access: Access, progress: Callable[[str], None]) -> str:
         try:
             account = self._storage.submit(lambda: self._cache().account).result()
             if account and account != access.account:
                 raise RefreshError("This cache belongs to a different Gmail account.")
-            password = access.password
-            if not password and self._session_access.account == access.account:
-                password = self._session_access.password
-            if not password:
-                try:
-                    password = self._credentials.read(access.account)
-                except Exception:
-                    raise RefreshError(
-                        "Could not open Windows Credential Locker. Enter an app password."
-                    ) from None
+            password = self._password_for(access)
             if not password:
                 raise RefreshError("Select Connect and enter a Gmail app password.")
             if self._cancelled.is_set():
@@ -142,6 +234,7 @@ class InboxService:
 
     def close(self) -> None:
         self.cancel()
+        self._smtp.shutdown(wait=True)
         self._network.shutdown(wait=True)
         self._storage.submit(self._close_cache).result()
         self._storage.shutdown(wait=True)
