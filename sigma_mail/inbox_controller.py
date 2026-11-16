@@ -1,10 +1,11 @@
-"""Present the live Inbox on the GUI thread using committed cache results."""
+"""Present the Gmail mailbox on the GUI thread using committed cache results."""
 
 from concurrent.futures import Future
 from typing import Literal
 
 from PyQt6.QtCore import QObject, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
+from PyQt6.QtNetwork import QNetworkInformation
 from PyQt6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit
 
 from .composer import ComposerWindow
@@ -12,7 +13,7 @@ from .composer_controller import prepare_draft
 from .gmail_imap import Access
 from .gmail_smtp import UNCERTAIN_MESSAGE
 from .inbox_cache import InboxSnapshot
-from .inbox_service import InboxService
+from .inbox_service import InboxService, MailboxResult
 from .local_draft_controller import LocalDraftController
 from .models import (
     AvailableContent,
@@ -33,6 +34,7 @@ class InboxController(QObject):
     draft_ready = pyqtSignal(int, object)
     refresh_ready = pyqtSignal(object)
     progress = pyqtSignal(str)
+    _inbox = Folder("inbox", "Inbox")
 
     def __init__(self, service: InboxService, window: MailboxWindow) -> None:
         super().__init__(window)
@@ -48,13 +50,20 @@ class InboxController(QObject):
         self._waiting_for_editor: str | None = None
         self._body_request = 0
         self._refreshing = False
+        self._online = False
         self._closing = False
         self._status_after_load = ""
+        QNetworkInformation.loadDefaultBackend()
+        self._network_info = QNetworkInformation.instance()
+        if self._network_info is not None:
+            self._network_info.reachabilityChanged.connect(self._reachability_changed)
 
         self._connect = window.add_connect_action()
         self._connect.setEnabled(False)
         self._connect.triggered.connect(self.connect_account)
         window.refresh_action.triggered.connect(self.refresh)
+        window.new_folder_requested.connect(self.new_folder)
+        window.move_requested.connect(self.move_selected)
         window.new_requested.connect(self.new_draft)
         window.edit_draft_requested.connect(self.open_selected_draft)
         window.reply_requested.connect(lambda: self._compose_from_selection("reply"))
@@ -70,6 +79,7 @@ class InboxController(QObject):
         self.draft_ready.connect(self._show_draft, queued)
         self.refresh_ready.connect(self._refresh_finished, queued)
         self.progress.connect(self._show_progress, queued)
+        self._update_folder_actions()
 
     def start(self) -> None:
         self._service.snapshot().add_done_callback(self.snapshot_ready.emit)
@@ -115,32 +125,158 @@ class InboxController(QObject):
 
     def refresh(self) -> None:
         if self._account:
-            self._start_refresh(Access(self._account))
+            folder = self._mail_folder(self._folder_id) or self._inbox
+            self._start_refresh(Access(self._account), folder.id)
 
-    def _start_refresh(self, access: Access) -> None:
+    def _start_refresh(self, access: Access, folder_id: str = "inbox") -> None:
         if self._refreshing or self._closing:
             return
+        self._begin_operation("Connecting to Gmail…")
+        future = self._service.refresh(access, self.progress.emit, folder_id)
+        future.add_done_callback(self.refresh_ready.emit)
+
+    def _begin_operation(self, status: str) -> None:
         self._refreshing = True
         self._connect.setEnabled(False)
         self._window.refresh_action.setEnabled(False)
-        self._window.demo_status.setText("Gmail Inbox · Refresh in progress")
-        self._window.show_action_status("Connecting to Gmail…")
-        future = self._service.refresh(access, self.progress.emit)
-        future.add_done_callback(self.refresh_ready.emit)
+        self._window.show_action_status(status)
+        self._update_folder_actions()
+
+    def _network_unavailable(self) -> bool:
+        return self._network_info is not None and self._network_info.reachability() in (
+            QNetworkInformation.Reachability.Disconnected,
+            QNetworkInformation.Reachability.Local,
+            QNetworkInformation.Reachability.Site,
+        )
+
+    def _reachability_changed(self) -> None:
+        if self._online and self._network_unavailable():
+            self._online = False
+            if not self._closing:
+                self._render_folders()
+        self._update_connection_status()
+        self._update_folder_actions()
+
+    def _update_connection_status(self) -> None:
+        account = f" · {self._account}" if self._account else ""
+        state = "Gmail online" if self._online else "Offline cache"
+        self._window.demo_status.setText(f"{state}{account} · Manual Gmail refresh")
+
+    def _mail_folder(self, folder_id: str) -> Folder | None:
+        if folder_id == self._inbox.id:
+            return self._inbox
+        return next(
+            (folder for folder in self._snapshot.folders if folder.id == folder_id),
+            None,
+        )
+
+    def _move_destinations(self) -> tuple[Folder, ...]:
+        return tuple(
+            folder
+            for folder in (self._inbox, *self._snapshot.folders)
+            if folder.provider_present and folder.id != self._folder_id
+        )
+
+    def _selected_ids(self) -> tuple[str, ...]:
+        return tuple(
+            item.data(0, Qt.ItemDataRole.UserRole)
+            for item in self._window.messages.selectedItems()
+        )
+
+    def _folder_actions_available(self) -> bool:
+        return (
+            self._online
+            and not self._network_unavailable()
+            and not self._refreshing
+            and not self._closing
+            and bool(self._account)
+        )
+
+    def _can_move(self) -> bool:
+        source = self._mail_folder(self._folder_id)
+        selected = self._selected_ids()
+        return (
+            self._folder_actions_available()
+            and source is not None
+            and source.provider_present
+            and bool(selected)
+            and all(
+                self._messages[message_id].provider_present for message_id in selected
+            )
+            and bool(self._move_destinations())
+        )
+
+    def _update_folder_actions(self) -> None:
+        available = self._folder_actions_available()
+        self._window.new_folder_action.setEnabled(available)
+        self._window.move_action.setEnabled(self._can_move())
+        self._window.new_folder_action.setToolTip(
+            "Create a folder in Gmail."
+            if available
+            else "New folder requires Gmail online."
+        )
+        self._window.move_action.setToolTip(
+            "Move the selected messages to another Gmail folder."
+            if available
+            else "Move requires Gmail online."
+        )
+
+    def new_folder(self) -> None:
+        if not self._folder_actions_available():
+            return
+        name = self._window.prompt_folder_name()
+        if name is None or not self._folder_actions_available():
+            return
+        self._begin_operation("Creating a Gmail folder…")
+        self._service.create_folder(self._account, name.strip()).add_done_callback(
+            self.refresh_ready.emit
+        )
+
+    def move_selected(self) -> None:
+        if not self._can_move():
+            return
+        source = self._mail_folder(self._folder_id)
+        selected = self._selected_ids()
+        destinations = self._move_destinations()
+        folder_id = self._window.choose_move_destination(destinations, None)
+        destination = next(
+            (folder for folder in destinations if folder.id == folder_id), None
+        )
+        if (
+            source is None
+            or destination is None
+            or self._folder_id != source.id
+            or selected != self._selected_ids()
+            or not self._can_move()
+        ):
+            return
+        self._begin_operation("Moving messages in Gmail…")
+        self._service.move_messages(
+            self._account,
+            source,
+            destination,
+            tuple(self._messages[message_id] for message_id in selected),
+            self.progress.emit,
+        ).add_done_callback(self.refresh_ready.emit)
 
     def _show_progress(self, message: str) -> None:
         if not self._closing:
             self._window.show_action_status(message)
 
-    def _refresh_finished(self, future: Future[str]) -> None:
+    def _refresh_finished(self, future: Future[MailboxResult]) -> None:
         self._refreshing = False
         if self._closing:
             self._window.close()
             return
         try:
-            self._status_after_load = future.result()
+            result = future.result()
         except Exception:
-            self._status_after_load = "Inbox refresh could not finish."
+            result = MailboxResult(
+                "Gmail operation could not finish. Refresh and check Gmail before trying again.",
+                online=False,
+            )
+        self._online = result.online and not self._network_unavailable()
+        self._status_after_load = result.message
         self.start()
 
     def _show_snapshot(self, future: Future[InboxSnapshot]) -> None:
@@ -158,12 +294,10 @@ class InboxController(QObject):
         self._window.new_action.setEnabled(True)
         if self._refreshing:
             return
-        account = f" · {self._account}" if self._account else ""
-        self._window.demo_status.setText(
-            f"Offline cache{account} · Manual Gmail refresh"
-        )
+        self._update_connection_status()
         self._connect.setEnabled(True)
         self._window.refresh_action.setEnabled(bool(self._account))
+        self._update_folder_actions()
         if self._status_after_load:
             self._window.show_action_status(self._status_after_load)
             self._status_after_load = ""
@@ -171,48 +305,61 @@ class InboxController(QObject):
             self._window.show_action_status("Connect to Gmail to download your Inbox.")
 
     def _render_folders(self) -> None:
-        messages = self._snapshot.messages
-        drafts = self._snapshot.drafts
-        sent = self._snapshot.sent
-        counts = {
-            "inbox": (len(messages), sum(not mail.is_read for mail in messages)),
-            "drafts": (len(drafts), 0),
-            "sent": (len(sent), 0),
-        }
-        with QSignalBlocker(self._window.folders):
-            self._window.show_folders(
-                (
-                    Folder("inbox", "Inbox"),
-                    Folder("drafts", "Drafts", role="drafts"),
-                    Folder("sent", "Sent (local)", role="sent"),
-                ),
-                counts,
+        folders = (
+            self._inbox,
+            Folder("drafts", "Drafts", role="drafts"),
+            Folder("sent", "Sent (local)", role="sent"),
+            *self._snapshot.folders,
+        )
+        counts = {}
+        for folder in folders:
+            messages = self._folder_messages(folder.id)
+            counts[folder.id] = (
+                len(messages),
+                sum(not mail.is_read for mail in messages),
             )
+        with QSignalBlocker(self._window.folders):
+            self._window.show_folders(folders, counts)
             self._window.select_folder(self._folder_id)
         self._render_messages(keep_selection=True)
 
     def _select_folder(self, folder_id: str | None) -> None:
-        if folder_id in ("inbox", "drafts", "sent"):
-            self._folder_id = folder_id
-            self._render_messages(keep_selection=False)
+        if folder_id is None:
+            return
+        self._folder_id = folder_id
+        self._render_messages(keep_selection=False)
+        folder = self._mail_folder(folder_id)
+        if (
+            folder is not None
+            and folder.id != self._inbox.id
+            and folder.provider_present
+            and self._folder_actions_available()
+        ):
+            self._start_refresh(Access(self._account), folder.id)
+
+    def _folder_messages(self, folder_id: str) -> tuple[MessageSummary, ...]:
+        if folder_id == "drafts":
+            return self._snapshot.drafts
+        if folder_id == "sent":
+            return self._snapshot.sent
+        messages = (
+            self._snapshot.messages
+            if folder_id == self._inbox.id
+            else self._snapshot.folder_messages.get(folder_id, ())
+        )
+        folder = self._mail_folder(folder_id)
+        if self._online and folder is not None and folder.provider_present:
+            return tuple(message for message in messages if message.provider_present)
+        return messages
 
     def _render_messages(self, *, keep_selection: bool) -> None:
-        messages = self._snapshot.messages
-        if self._folder_id == "drafts":
-            messages = self._snapshot.drafts
-        elif self._folder_id == "sent":
-            messages = self._snapshot.sent
-        selected = self._window.messages.selectedItems()
-        selected_id = (
-            selected[0].data(0, Qt.ItemDataRole.UserRole)
-            if keep_selection and selected
-            else None
-        )
+        messages = self._folder_messages(self._folder_id)
+        selected = set(self._selected_ids()) if keep_selection else set()
         self._messages = {message.id: message for message in messages}
-        self._window.show_messages(messages, folder_selected=True)
-        self._window.show_no_selection()
-        if selected_id in self._messages:
-            self._window.select_message(selected_id)
+        with QSignalBlocker(self._window.messages):
+            self._window.show_messages(messages, folder_selected=True)
+        self._window.restore_message_selection(selected)
+        self._select_message()
 
     def _select_message(self) -> None:
         self._body_request += 1
@@ -220,8 +367,14 @@ class InboxController(QObject):
         self._selected_draft = None
         self._selected_content = None
         items = self._window.messages.selectedItems()
+        self._update_folder_actions()
         if not items or self._closing:
             self._window.show_no_selection()
+            return
+        if len(items) > 1:
+            self._window.show_no_selection()
+            self._window.subject.setText(f"{len(items)} messages selected")
+            self._window.content_state.setText("Select one message to read it.")
             return
         message_id = items[0].data(0, Qt.ItemDataRole.UserRole)
         message = self._messages.get(message_id)

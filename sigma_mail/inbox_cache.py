@@ -1,8 +1,8 @@
-"""SQLite cache for one Gmail Inbox profile. Used only on the storage thread."""
+"""SQLite cache for one Gmail profile. Used only on the storage thread."""
 
 import json
 import sqlite3
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,6 +11,7 @@ from .models import (
     ContentResult,
     Draft,
     DraftSaved,
+    Folder,
     MessageSummary,
     MissingContent,
     Submission,
@@ -30,6 +31,8 @@ class InboxSnapshot:
     messages: tuple[MessageSummary, ...]
     drafts: tuple[MessageSummary, ...] = ()
     sent: tuple[MessageSummary, ...] = ()
+    folders: tuple[Folder, ...] = ()
+    folder_messages: dict[str, tuple[MessageSummary, ...]] = field(default_factory=dict)
 
 
 class DraftConflict(Exception):
@@ -58,6 +61,21 @@ class InboxCache:
                     missing_reason TEXT NOT NULL,
                     present INTEGER NOT NULL,
                     PRIMARY KEY (uid_validity, uid)
+                );
+                CREATE TABLE IF NOT EXISTS gmail_folders (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    present INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS folder_messages (
+                    folder_id TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL,
+                    uid INTEGER NOT NULL,
+                    headers TEXT NOT NULL,
+                    body TEXT,
+                    missing_reason TEXT NOT NULL,
+                    present INTEGER NOT NULL,
+                    PRIMARY KEY (folder_id, uid_validity, uid)
                 );
                 CREATE TABLE IF NOT EXISTS drafts (
                     id TEXT PRIMARY KEY,
@@ -100,23 +118,41 @@ class InboxCache:
                 raise ValueError("This cache belongs to a different Gmail account.")
             self._db.execute("DELETE FROM scan_uids")
 
+    def save_folders(self, folders: tuple[Folder, ...]) -> None:
+        with self._db:
+            self._db.execute("UPDATE gmail_folders SET present = 0")
+            self._db.executemany(
+                """
+                INSERT INTO gmail_folders (id, name, present) VALUES (?, ?, 1)
+                ON CONFLICT (id) DO UPDATE SET name = excluded.name, present = 1
+                """,
+                [(folder.id, folder.name) for folder in folders],
+            )
+
     def commit_batch(
-        self, uid_validity: int, batch: list[tuple[int, CachedMessage]]
+        self,
+        uid_validity: int,
+        batch: list[tuple[int, CachedMessage]],
+        folder_id: str = "inbox",
     ) -> None:
+        table, columns, placeholders, scope = self._mailbox_scope(folder_id)
         with self._db:
             for uid, message in batch:
                 headers = asdict(message.summary)
                 headers["date"] = message.summary.date.isoformat()
                 self._db.execute(
-                    """
-                    INSERT INTO inbox VALUES (?, ?, ?, ?, ?, 1)
-                    ON CONFLICT (uid_validity, uid) DO UPDATE SET
+                    f"""
+                    INSERT INTO {table} (
+                        {columns}uid_validity, uid, headers, body, missing_reason, present
+                    ) VALUES ({placeholders}?, ?, ?, ?, ?, 1)
+                    ON CONFLICT ({columns}uid_validity, uid) DO UPDATE SET
                         headers = excluded.headers,
-                        body = COALESCE(excluded.body, inbox.body),
+                        body = COALESCE(excluded.body, {table}.body),
                         missing_reason = excluded.missing_reason,
                         present = 1
                     """,
                     (
+                        *scope,
                         uid_validity,
                         uid,
                         json.dumps(headers),
@@ -126,17 +162,26 @@ class InboxCache:
                 )
                 self._db.execute("INSERT INTO scan_uids VALUES (?)", (uid,))
 
-    def finish_scan(self, uid_validity: int) -> None:
+    def finish_scan(self, uid_validity: int, folder_id: str = "inbox") -> None:
+        table, _, _, scope = self._mailbox_scope(folder_id)
+        folder_filter = "folder_id = ? AND " if scope else ""
         with self._db:
             self._db.execute(
-                """
-                UPDATE inbox SET present = 0
-                WHERE present = 1 AND (
+                f"""
+                UPDATE {table} SET present = 0
+                WHERE {folder_filter}present = 1 AND (
                     uid_validity != ? OR uid NOT IN (SELECT uid FROM scan_uids)
                 )
                 """,
-                (uid_validity,),
+                (*scope, uid_validity),
             )
+
+    @staticmethod
+    def _mailbox_scope(folder_id: str) -> tuple[str, str, str, tuple[str, ...]]:
+        # The legacy Inbox table keeps its original IDs and schema.
+        if folder_id == "inbox":
+            return "inbox", "", "", ()
+        return "folder_messages", "folder_id, ", "?, ", (folder_id,)
 
     def snapshot(self) -> InboxSnapshot:
         rows = self._db.execute("SELECT headers, present FROM inbox").fetchall()
@@ -177,7 +222,33 @@ class InboxCache:
                 sent.append(summary)
             else:
                 drafts.append(summary)
-        return InboxSnapshot(self.account, tuple(messages), tuple(drafts), tuple(sent))
+        folders = tuple(
+            Folder(folder_id, name, provider_present=bool(present))
+            for folder_id, name, present in self._db.execute(
+                "SELECT id, name, present FROM gmail_folders ORDER BY name COLLATE NOCASE"
+            )
+        )
+        by_folder: dict[str, list[MessageSummary]] = {
+            folder.id: [] for folder in folders
+        }
+        for folder_id, headers, present in self._db.execute("""
+            SELECT m.folder_id, m.headers, m.present AND f.present
+            FROM folder_messages AS m JOIN gmail_folders AS f ON f.id = m.folder_id
+            """):
+            by_folder[folder_id].append(self._summary(headers, present))
+        return InboxSnapshot(
+            self.account,
+            tuple(messages),
+            tuple(drafts),
+            tuple(sent),
+            folders,
+            {
+                folder_id: tuple(
+                    sorted(rows, key=lambda mail: (mail.date, mail.id), reverse=True)
+                )
+                for folder_id, rows in by_folder.items()
+            },
+        )
 
     def save_draft(self, draft: Draft) -> DraftSaved:
         with self._db:
@@ -290,13 +361,22 @@ class InboxCache:
         )
 
     def read_body(self, message_id: str) -> ContentResult:
-        uid_validity, uid = map(int, message_id.split(":"))
+        parts = message_id.rsplit(":", 2)
+        folder_id = parts[0] if len(parts) == 3 else "inbox"
+        uid_validity, uid = map(int, parts[-2:])
+        table, _, _, scope = self._mailbox_scope(folder_id)
+        folder_filter = "folder_id = ? AND " if scope else ""
+        folder_present = (
+            " AND (SELECT present FROM gmail_folders WHERE id = folder_id)"
+            if scope
+            else ""
+        )
         row = self._db.execute(
-            """
-            SELECT headers, present, body, missing_reason FROM inbox
-            WHERE uid_validity = ? AND uid = ?
+            f"""
+            SELECT headers, present{folder_present}, body, missing_reason FROM {table}
+            WHERE {folder_filter}uid_validity = ? AND uid = ?
             """,
-            (uid_validity, uid),
+            (*scope, uid_validity, uid),
         ).fetchone()
         if row is None:
             return MissingContent("The message is missing from the local cache.")
