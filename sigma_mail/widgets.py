@@ -51,9 +51,11 @@ class MailboxWindow(QMainWindow):
     delete_requested = pyqtSignal()
     new_folder_requested = pyqtSignal()
     toggle_read_requested = pyqtSignal()
+    set_read_requested = pyqtSignal(bool)
 
     def __init__(self, *, demo: bool = True) -> None:
         super().__init__()
+        self._demo = demo
         self.setWindowTitle("Σ Mail - Fictional demo" if demo else "Σ Mail - Gmail")
         self.resize(1240, 820)
         self.setMinimumSize(940, 640)
@@ -131,7 +133,6 @@ class MailboxWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 2)
         central = QWidget()
-        self._demo = demo
         layout = QVBoxLayout(central)
         layout.setContentsMargins(6, 4, 6, 0)
         self.demo_status = self._plain_label(
@@ -208,16 +209,30 @@ class MailboxWindow(QMainWindow):
         )
         self.move_action = QAction("Move", self)
         self.move_action.triggered.connect(lambda: self.move_requested.emit())
-        self.delete_action = QAction("Delete to Trash", self)
+        self.delete_action = QAction(
+            "Delete to Trash" if self._demo else "Move to Trash", self
+        )
         self.delete_action.triggered.connect(lambda: self.delete_requested.emit())
         self.new_folder_action = QAction("New folder", self)
         self.new_folder_action.triggered.connect(
             lambda: self.new_folder_requested.emit()
         )
-        self.mark_read_action = QAction("Mark read", self)
-        self.mark_read_action.triggered.connect(
-            lambda: self.toggle_read_requested.emit()
+        self.mark_read_action = QAction(
+            "Mark read" if self._demo else "Mark as read", self
         )
+        self.mark_unread_action = QAction("Mark as unread", self)
+        self.mark_unread_action.setEnabled(False)
+        if self._demo:
+            self.mark_read_action.triggered.connect(
+                lambda: self.toggle_read_requested.emit()
+            )
+        else:
+            self.mark_read_action.triggered.connect(
+                lambda: self.set_read_requested.emit(True)
+            )
+            self.mark_unread_action.triggered.connect(
+                lambda: self.set_read_requested.emit(False)
+            )
         self.provider_actions = [
             self.refresh_action,
             self.move_action,
@@ -238,34 +253,43 @@ class MailboxWindow(QMainWindow):
 
     def _reading_controls(self) -> QWidget:
         panel = QWidget()
-        layout = QHBoxLayout(panel)
+        layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.message_action_buttons = tuple(
-            self._action_button(action)
-            for action in (
+        actions = (
+            self.reply_action,
+            self.forward_action,
+            self.mark_read_action,
+            self.move_action,
+            self.delete_action,
+        )
+        if not self._demo:
+            actions = (
                 self.reply_action,
                 self.forward_action,
-                self.mark_read_action,
                 self.move_action,
+                self.mark_read_action,
+                self.mark_unread_action,
                 self.delete_action,
             )
+        self.message_action_buttons = tuple(
+            self._action_button(action) for action in actions
         )
         self.open_draft_button = self._action_button(self.edit_draft_action)
-        for button in (*self.message_action_buttons, self.open_draft_button):
-            layout.addWidget(button)
-        layout.addStretch()
+        buttons = (*self.message_action_buttons, self.open_draft_button)
+        rows = (buttons,) if self._demo else (buttons[:3], buttons[3:])
+        for row in rows:
+            row_layout = QHBoxLayout()
+            for button in row:
+                row_layout.addWidget(button)
+            row_layout.addStretch()
+            layout.addLayout(row_layout)
         return panel
 
     def _show_draft_controls(self, is_draft: bool) -> None:
         self.edit_draft_action.setEnabled(is_draft)
         self.open_draft_button.setVisible(is_draft)
         for button in self.message_action_buttons:
-            available_in_live = button.defaultAction() in (
-                self.reply_action,
-                self.forward_action,
-                self.move_action,
-            )
-            button.setVisible(not is_draft and (self._demo or available_in_live))
+            button.setVisible(not is_draft)
 
     def _search_controls(self) -> QWidget:
         panel = QWidget()
@@ -327,7 +351,8 @@ class MailboxWindow(QMainWindow):
         self.move_action.setEnabled(online and ordinary_selected)
         self.mark_read_action.setEnabled(online and ordinary_selected)
         self.delete_action.setEnabled(online and ordinary_selected and can_trash)
-        self.mark_read_action.setText("Mark unread" if is_read else "Mark read")
+        if self._demo:
+            self.mark_read_action.setText("Mark unread" if is_read else "Mark read")
         for action in (
             self.move_action,
             self.delete_action,
