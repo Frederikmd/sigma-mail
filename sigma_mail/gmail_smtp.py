@@ -57,6 +57,8 @@ def prepare_message(
     message["Subject"] = draft.subject
     message["Date"] = formatdate()
     message["Message-ID"] = make_msgid(domain=account.rsplit("@", 1)[-1])
+    if draft.references:
+        message["References"] = " ".join(draft.references)
     message.set_content(draft.body, cte="quoted-printable")
     bcc = policy.SMTP.header_factory("Bcc", ", ".join(recipients.bcc))
     addresses = tuple(

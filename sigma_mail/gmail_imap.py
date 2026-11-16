@@ -155,7 +155,16 @@ def decode_message(
     mail = BytesParser(policy=policy.default).parsebytes(raw, headersonly=oversized)
 
     def addresses(name: str) -> tuple[str, ...]:
-        return tuple(str(address) for address in getattr(mail[name], "addresses", ()))
+        return tuple(
+            str(address)
+            for address in getattr(mail[name], "addresses", ())
+            if address.username
+        )
+
+    def message_ids(name: str) -> tuple[str, ...]:
+        value = str(mail[name] or "")
+        pattern = r"<[^\x00-\x20\x7f<>@]+@[^\x00-\x20\x7f<>@]+>"
+        return tuple(token for token in re.findall(pattern, value) if token.isascii())
 
     date = received
     try:
@@ -173,6 +182,9 @@ def decode_message(
         is_read,
         cc=addresses("Cc"),
         bcc=addresses("Bcc"),
+        reply_to=", ".join(addresses("Reply-To")) or None,
+        internet_message_id=next(iter(message_ids("Message-ID")), None),
+        references=message_ids("References"),
     )
     if oversized:
         return CachedMessage(summary, None, "Body exceeds the 2 MiB download limit.")

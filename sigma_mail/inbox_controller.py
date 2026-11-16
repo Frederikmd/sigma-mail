@@ -1,6 +1,7 @@
 """Present the live Inbox on the GUI thread using committed cache results."""
 
 from concurrent.futures import Future
+from typing import Literal
 
 from PyQt6.QtCore import QObject, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
@@ -43,6 +44,7 @@ class InboxController(QObject):
         self._messages: dict[str, MessageSummary] = {}
         self._editors: dict[str, LocalDraftController] = {}
         self._selected_draft: Draft | None = None
+        self._selected_content: AvailableContent | None = None
         self._waiting_for_editor: str | None = None
         self._body_request = 0
         self._refreshing = False
@@ -55,6 +57,10 @@ class InboxController(QObject):
         window.refresh_action.triggered.connect(self.refresh)
         window.new_requested.connect(self.new_draft)
         window.edit_draft_requested.connect(self.open_selected_draft)
+        window.reply_requested.connect(lambda: self._compose_from_selection("reply"))
+        window.forward_requested.connect(
+            lambda: self._compose_from_selection("forward")
+        )
         window.folder_selected.connect(self._select_folder)
         window.messages.itemSelectionChanged.connect(self._select_message)
         window.close_requested.connect(self._close_window)
@@ -212,6 +218,7 @@ class InboxController(QObject):
         self._body_request += 1
         request = self._body_request
         self._selected_draft = None
+        self._selected_content = None
         items = self._window.messages.selectedItems()
         if not items or self._closing:
             self._window.show_no_selection()
@@ -240,6 +247,8 @@ class InboxController(QObject):
             result = future.result()
         except Exception:
             result = StorageFailure("Could not read the message from the local cache.")
+        if isinstance(result, AvailableContent):
+            self._selected_content = result
         self._window.show_message(message, result)
 
     def _show_draft(
@@ -256,7 +265,10 @@ class InboxController(QObject):
         if isinstance(draft, Draft):
             if summary.is_draft:
                 self._selected_draft = draft
-            self._window.show_message(summary, AvailableContent(summary, draft.body))
+            content = AvailableContent(summary, draft.body)
+            if not summary.is_draft:
+                self._selected_content = content
+            self._window.show_message(summary, content)
             if summary.submission_locked:
                 self._window.content_state.setText(UNCERTAIN_MESSAGE)
             elif self._folder_id == "sent":
@@ -268,6 +280,14 @@ class InboxController(QObject):
 
     def new_draft(self) -> None:
         self._open_editor(prepare_draft(self._account), saved=False)
+
+    def _compose_from_selection(self, mode: Literal["reply", "forward"]) -> None:
+        content = self._selected_content
+        if content is None or content.completeness != "complete":
+            return
+        if mode == "reply" and not (content.headers.reply_to or content.headers.sender):
+            return
+        self._open_editor(prepare_draft(self._account, mode, content), saved=False)
 
     def open_selected_draft(self) -> None:
         if self._selected_draft is not None:
