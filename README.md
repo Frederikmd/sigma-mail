@@ -34,6 +34,30 @@ py -3.11 -m venv .venv
    with the same command. Select the message in **Offline cache** and compare the
    headers and body. Leave Windows disconnected for the draft check below.
 
+## Search downloaded mail
+
+Use **Basic** to search sender and recipient names and addresses, including
+available CC and BCC, or available body text. Basic treats characters such as
+`.` and `*` literally. Search covers cached Gmail mail across folders and local
+Sent copies. Drafts are excluded. Search works offline, with results limited
+to mail and bodies stored on this device.
+
+Use **Advanced** for field-specific conditions and combinations.
+
+- `sender:"alice"`, `recipient:"bob@example.org"` and `body:"review"` match
+  literal text. Both modes normalize Unicode to NFC and ignore case for literals.
+- `body:/meeting.*/` searches the body with a Python regular expression. `sender`
+  and `recipient` also accept regex. Regex is case-sensitive unless the pattern
+  changes it, for example `body:/(?i)meeting.*/`.
+- Use uppercase `NOT`, `AND` and `OR` in that order of precedence. Parentheses
+  override precedence. Example: `sender:"alice" AND (body:"review" OR body:/Q[0-9]/)`.
+- Use `\"` for a quote and `\\` for a backslash inside quoted text. Use `\/`
+  for a slash inside regex delimiters. Other regex escapes keep their Python meaning.
+
+Use **Cancel search** or submit another query while a search runs. A cancelled,
+invalid or failed search leaves the current view visible. Searches have a five-second
+deadline, including worker startup. **Clear** returns to the previous folder.
+
 ## Try local drafts offline
 
 1. With Windows disconnected, open Σ Mail using the launch command above.

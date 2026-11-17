@@ -45,6 +45,7 @@ class MailboxWindow(QMainWindow):
     edit_draft_requested = pyqtSignal()
     search_requested = pyqtSignal(str)
     clear_search_requested = pyqtSignal()
+    cancel_search_requested = pyqtSignal()
     simulation_changed = pyqtSignal(bool)
     close_requested = pyqtSignal(object)
     move_requested = pyqtSignal()
@@ -146,7 +147,6 @@ class MailboxWindow(QMainWindow):
         layout.addWidget(search_controls)
         layout.addWidget(simulation_controls)
         if not demo:
-            search_controls.hide()
             simulation_controls.hide()
             self.new_action.setEnabled(False)
             self.refresh_action.setToolTip(
@@ -175,7 +175,12 @@ class MailboxWindow(QMainWindow):
         for first, second in zip(reading_tab_order, reading_tab_order[1:]):
             QWidget.setTabOrder(first, second)
         QWidget.setTabOrder(self.search_input, self.search_button)
-        QWidget.setTabOrder(self.search_button, self.clear_search_button)
+        if demo:
+            QWidget.setTabOrder(self.search_button, self.clear_search_button)
+        else:
+            QWidget.setTabOrder(self.search_mode, self.search_input)
+            QWidget.setTabOrder(self.search_button, self.cancel_search_button)
+            QWidget.setTabOrder(self.cancel_search_button, self.clear_search_button)
         QWidget.setTabOrder(self.clear_search_button, self.simulation)
         QWidget.setTabOrder(self.simulation, new_folder_button)
         QWidget.setTabOrder(new_folder_button, self.folders)
@@ -297,8 +302,10 @@ class MailboxWindow(QMainWindow):
 
     def _search_controls(self) -> QWidget:
         panel = QWidget()
-        layout = QHBoxLayout(panel)
+        layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        layout.addLayout(row)
         label = QLabel("Search mail")
         self.search_input = QLineEdit()
         self.search_input.setAccessibleName("Search mail")
@@ -316,11 +323,34 @@ class MailboxWindow(QMainWindow):
         self.clear_search_button.clicked.connect(
             lambda: self.clear_search_requested.emit()
         )
-        layout.addWidget(label)
-        layout.addWidget(self.search_input, 1)
-        layout.addWidget(self.search_button)
-        layout.addWidget(self.clear_search_button)
+        row.addWidget(label)
+        if not self._demo:
+            self.search_mode = QComboBox()
+            self.search_mode.setAccessibleName("Search mode")
+            self.search_mode.addItems(["Basic", "Advanced"])
+            row.addWidget(self.search_mode)
+            self.search_input.setToolTip(
+                'Basic matches literal text. Advanced example: sender:"alice" AND body:/meeting.*/'
+            )
+            label.setToolTip(self.search_input.toolTip())
+        row.addWidget(self.search_input, 1)
+        row.addWidget(self.search_button)
+        if not self._demo:
+            self.cancel_search_button = QPushButton("Cancel search")
+            self.cancel_search_button.setEnabled(False)
+            self.cancel_search_button.clicked.connect(self.cancel_search_requested.emit)
+            row.addWidget(self.cancel_search_button)
+            self.search_status = self._plain_label("")
+            layout.addWidget(self.search_status)
+            self.show_search_status("")
+            self.search_button.setEnabled(False)
+        row.addWidget(self.clear_search_button)
         return panel
+
+    def show_search_status(self, message: str, *, running: bool = False) -> None:
+        scope = "Search covers cached Gmail mail, local Sent and available bodies."
+        self.search_status.setText(f"{message} {scope}" if message else scope)
+        self.cancel_search_button.setEnabled(running)
 
     def _simulation_controls(self) -> QWidget:
         panel = QWidget()

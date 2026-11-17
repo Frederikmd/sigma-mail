@@ -25,6 +25,7 @@ from .models import (
     StorageFailure,
 )
 from .template_controller import TemplateController
+from .search_worker import SearchOutcome
 from .validation import parse_recipients
 from .widgets import MailboxWindow
 
@@ -35,6 +36,7 @@ class InboxController(QObject):
     draft_ready = pyqtSignal(int, object)
     refresh_ready = pyqtSignal(object)
     progress = pyqtSignal(str)
+    search_ready = pyqtSignal(int, object)
     _inbox = Folder("inbox", "Inbox")
 
     def __init__(self, service: InboxService, window: MailboxWindow) -> None:
@@ -55,6 +57,9 @@ class InboxController(QObject):
         self._online = False
         self._closing = False
         self._status_after_load = ""
+        self._search_request = 0
+        self._search_running = False
+        self._search_view: tuple[str, SearchOutcome] | None = None
         QNetworkInformation.loadDefaultBackend()
         self._network_info = QNetworkInformation.instance()
         if self._network_info is not None:
@@ -80,12 +85,16 @@ class InboxController(QObject):
         window.folder_selected.connect(self._select_folder)
         window.messages.itemSelectionChanged.connect(self._select_message)
         window.close_requested.connect(self._close_window)
+        window.search_requested.connect(self.search)
+        window.clear_search_requested.connect(self.clear_search)
+        window.cancel_search_requested.connect(self.cancel_search)
         queued = Qt.ConnectionType.QueuedConnection
         self.snapshot_ready.connect(self._show_snapshot, queued)
         self.body_ready.connect(self._show_body, queued)
         self.draft_ready.connect(self._show_draft, queued)
         self.refresh_ready.connect(self._refresh_finished, queued)
         self.progress.connect(self._show_progress, queued)
+        self.search_ready.connect(self._search_finished, queued)
         self._update_folder_actions()
 
     def start(self) -> None:
@@ -203,6 +212,8 @@ class InboxController(QObject):
         )
 
     def _mutable_selection(self) -> tuple[Folder, tuple[MessageSummary, ...]] | None:
+        if self._search_view is not None:
+            return None
         source = self._mail_folder(self._folder_id)
         if (
             not self._folder_actions_available()
@@ -363,6 +374,7 @@ class InboxController(QObject):
         self._snapshot = snapshot
         self._render_folders()
         self._window.new_action.setEnabled(True)
+        self._window.search_button.setEnabled(True)
         if self._refreshing:
             return
         self._update_connection_status()
@@ -397,6 +409,7 @@ class InboxController(QObject):
     def _select_folder(self, folder_id: str | None) -> None:
         if folder_id is None:
             return
+        self._discard_search()
         self._folder_id = folder_id
         self._render_messages(keep_selection=False)
         folder = self._mail_folder(folder_id)
@@ -428,11 +441,18 @@ class InboxController(QObject):
         return messages
 
     def _render_messages(self, *, keep_selection: bool) -> None:
-        messages = self._folder_messages(self._folder_id)
+        if self._search_view is None:
+            messages = self._folder_messages(self._folder_id)
+        else:
+            query, result = self._search_view
+            messages = result.messages
         selected = set(self._selected_ids()) if keep_selection else set()
         self._messages = {message.id: message for message in messages}
         with QSignalBlocker(self._window.messages):
-            self._window.show_messages(messages, folder_selected=True)
+            if self._search_view is None:
+                self._window.show_messages(messages, folder_selected=True)
+            else:
+                self._window.show_search_results(messages, query)
         self._window.restore_message_selection(selected)
         self._select_message()
 
@@ -456,7 +476,12 @@ class InboxController(QObject):
         if message is None:
             return
         self._window.show_message(message, None)
-        if message.is_draft or self._folder_id == "sent":
+        local_sent = (
+            self._folder_id == "sent"
+            if self._search_view is None
+            else message_id in self._search_view[1].local_sent_ids
+        )
+        if message.is_draft or local_sent:
             self._window.edit_draft_action.setEnabled(False)
             future = self._service.read_draft(message_id)
             future.add_done_callback(
@@ -465,6 +490,63 @@ class InboxController(QObject):
             return
         future = self._service.read_body(message_id)
         future.add_done_callback(lambda result: self.body_ready.emit(request, result))
+
+    def search(self, query: str) -> None:
+        if self._closing or not self._window.search_button.isEnabled():
+            return
+        self._search_request += 1
+        request = self._search_request
+        self._search_running = True
+        self._window.show_search_status("Searching…", running=True)
+        advanced = self._window.search_mode.currentText() == "Advanced"
+        self._service.search(query, advanced).add_done_callback(
+            lambda result: self.search_ready.emit(request, (query, result))
+        )
+
+    def _search_finished(
+        self, request: int, response: tuple[str, Future[SearchOutcome]]
+    ) -> None:
+        if self._closing or request != self._search_request or not self._search_running:
+            return
+        self._search_running = False
+        query, future = response
+        try:
+            result = future.result()
+        except Exception:
+            result = SearchOutcome(error="The search worker could not finish.")
+        if result.error:
+            self._window.show_search_status(result.error)
+            return
+        self._search_view = (query, result)
+        self._render_messages(keep_selection=False)
+        status = (
+            f"{len(result.messages)} matches." if result.messages else "No matches."
+        )
+        if result.missing_bodies:
+            status += f" Cached messages without a body: {result.missing_bodies}."
+        self._window.show_search_status(status)
+
+    def cancel_search(self) -> None:
+        if self._search_running:
+            self._invalidate_search()
+            self._window.show_search_status("Search cancelled.")
+
+    def _invalidate_search(self) -> None:
+        self._search_request += 1
+        self._search_running = False
+        self._service.cancel_search()
+
+    def _discard_search(self) -> None:
+        self._invalidate_search()
+        self._search_view = None
+        self._window.show_search_status("")
+
+    def clear_search(self) -> None:
+        self._discard_search()
+        self._window.search_input.clear()
+        with QSignalBlocker(self._window.folders):
+            self._window.select_folder(self._folder_id)
+        self._render_messages(keep_selection=False)
 
     def _show_body(self, request: int, future: Future[ContentResult]) -> None:
         if self._closing or request != self._body_request:
@@ -499,7 +581,7 @@ class InboxController(QObject):
             self._window.show_message(summary, content)
             if summary.submission_locked:
                 self._window.content_state.setText(UNCERTAIN_MESSAGE)
-            elif self._folder_id == "sent":
+            elif not summary.is_draft:
                 self._window.content_state.setText("Gmail accepted the submission.")
             return
         result = draft or MissingContent("The draft is missing from local storage.")
@@ -561,6 +643,7 @@ class InboxController(QObject):
                 event.ignore()
                 return
         self._closing = True
+        self._invalidate_search()
         if self._refreshing:
             self._service.cancel()
             self._window.show_action_status("Closing after the current IMAP operation…")
