@@ -28,16 +28,20 @@ class ComposerWindow(QWidget):
     close_requested = pyqtSignal(object)
     closed = pyqtSignal()
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, *, demo: bool = True) -> None:
         super().__init__(parent, Qt.WindowType.Window)
+        self._demo = demo
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("Write email - Temporary demo draft[*]")
+        title = "Write email - Temporary demo draft[*]" if demo else "Local draft[*]"
+        self.setWindowTitle(title)
         self.resize(760, 710)
         self.setMinimumSize(620, 590)
         layout = QVBoxLayout(self)
         self.notice = QLabel(
             "Demo - fictional data; no account connected.\n"
             "Temporary draft: saved only until this application closes."
+            if demo
+            else "This draft is stored on this device and can be edited offline."
         )
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -85,7 +89,9 @@ class ComposerWindow(QWidget):
         layout.addWidget(body_label)
         layout.addWidget(self.body_field, 1)
 
-        template_row = QHBoxLayout()
+        template_panel = QWidget()
+        template_row = QHBoxLayout(template_panel)
+        template_row.setContentsMargins(0, 0, 0, 0)
         template_label = QLabel("&Template:")
         self.templates = QComboBox()
         self.templates.setAccessibleName("Template")
@@ -95,14 +101,14 @@ class ComposerWindow(QWidget):
         template_row.addWidget(template_label)
         template_row.addWidget(self.templates, 1)
         template_row.addWidget(self.apply_button)
-        layout.addLayout(template_row)
+        layout.addWidget(template_panel)
 
         self.save_status = QLabel()
         self.save_status.setWordWrap(True)
         self.save_status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.save_status)
         buttons = QHBoxLayout()
-        self.send_button = QPushButton("Send (simulated)")
+        self.send_button = QPushButton("Send (simulated)" if demo else "Send")
         self.send_button.clicked.connect(lambda: self.send_requested.emit())
         self.save_button = QPushButton("Save draft")
         self.save_button.clicked.connect(lambda: self.save_requested.emit())
@@ -113,6 +119,9 @@ class ComposerWindow(QWidget):
         buttons.addWidget(self.save_button)
         buttons.addWidget(self.close_button)
         layout.addLayout(buttons)
+        if not demo:
+            template_panel.hide()
+            self.mode_status.hide()
         self.setStyleSheet(
             "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus "
             "{ border: 2px solid #365779; }"
@@ -167,6 +176,11 @@ class ComposerWindow(QWidget):
         self.send_button.setEnabled(available)
         self.send_button.setToolTip(reason)
 
+    def set_fields_read_only(self, read_only: bool) -> None:
+        for field in (self.to_field, self.cc_field, self.bcc_field, self.subject_field):
+            field.setReadOnly(read_only)
+        self.body_field.setReadOnly(read_only)
+
     def clear_field_errors(self) -> None:
         for error in self.field_errors.values():
             error.clear()
@@ -185,9 +199,7 @@ class ComposerWindow(QWidget):
             "Demo - fictional data; no account connected.\n"
             "Temporary simulated Sent copy: resets when this application closes."
         )
-        for field in (self.to_field, self.cc_field, self.bcc_field, self.subject_field):
-            field.setReadOnly(True)
-        self.body_field.setReadOnly(True)
+        self.set_fields_read_only(True)
         self.save_button.setEnabled(False)
         self.templates.setEnabled(False)
         self.apply_button.setEnabled(False)
@@ -206,11 +218,19 @@ class ComposerWindow(QWidget):
         return dialog.clickedButton() is replace_button
 
     def ask_close_choice(self) -> QMessageBox.StandardButton:
+        if self._demo:
+            title = "Save temporary draft?"
+            message = (
+                "Save changes for this application session before closing?\n"
+                "Saved drafts also disappear when the application closes."
+            )
+        else:
+            title = "Save local draft?"
+            message = "Save your changes to this device before closing?"
         return QMessageBox.question(
             self,
-            "Save temporary draft?",
-            "Save changes for this application session before closing?\n"
-            "Saved drafts also disappear when the application closes.",
+            title,
+            message,
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,

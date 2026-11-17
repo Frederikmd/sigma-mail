@@ -27,6 +27,8 @@ class MessageSummary:
     references: tuple[str, ...] = ()
     is_draft: bool = False
     is_simulated_submission: bool = False
+    provider_present: bool = True
+    submission_locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,20 @@ class Draft:
 @dataclass(frozen=True)
 class DraftSaved:
     draft_id: str
+
+
+@dataclass(frozen=True)
+class Submission:
+    state: Literal["accepted", "failed", "uncertain"]
+    message: str
+
+
+@dataclass(frozen=True)
+class SendResult:
+    submission: Submission | None = None
+    error: str = ""
+    saved_draft: Draft | None = None
+    blocked: bool = False
 
 
 @dataclass(frozen=True)
