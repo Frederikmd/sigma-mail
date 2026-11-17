@@ -1,16 +1,24 @@
-"""Coordinate the network and SQLite workers for manual Inbox refresh."""
+"""Coordinate Gmail and SQLite operations on their respective workers."""
 
 import imaplib
 import sqlite3
 import ssl
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from .gmail_imap import Access, CredentialStore, GmailInbox, RefreshError
+from .gmail_imap import (
+    Access,
+    CredentialStore,
+    GmailInbox,
+    MailboxOutcomeUnknown,
+    MailboxRejected,
+    MoveState,
+    RefreshError,
+)
 from .gmail_smtp import (
     SMTPPreflightError,
     UNCERTAIN_MESSAGE,
@@ -19,9 +27,32 @@ from .gmail_smtp import (
     submit,
 )
 from .inbox_cache import DraftConflict, InboxCache, InboxSnapshot, SubmissionBlocked
-from .models import ContentResult, Draft, DraftSaved, FieldError, SendResult
+from .models import (
+    ContentResult,
+    Draft,
+    DraftSaved,
+    FieldError,
+    Folder,
+    MessageSummary,
+    SendResult,
+)
 from .models import StorageFailure, Submission
 from .validation import validate_submission
+
+MAILBOX_ERRORS = (
+    RefreshError,
+    OSError,
+    sqlite3.Error,
+    imaplib.IMAP4.error,
+    ValueError,
+    LookupError,
+)
+
+
+@dataclass(frozen=True)
+class MailboxResult:
+    message: str
+    online: bool
 
 
 class InboxService:
@@ -153,9 +184,11 @@ class InboxService:
 
         return self._storage.submit(read)
 
-    def refresh(self, access: Access, progress: Callable[[str], None]) -> Future[str]:
+    def refresh(
+        self, access: Access, progress: Callable[[str], None], folder_id: str = "inbox"
+    ) -> Future[MailboxResult]:
         self._cancelled.clear()
-        return self._network.submit(self._refresh, access, progress)
+        return self._network.submit(self._refresh, access, progress, folder_id)
 
     def _password_for(self, access: Access) -> str:
         if access.password:
@@ -170,29 +203,65 @@ class InboxService:
                 "Could not open Windows Credential Locker. Enter an app password."
             ) from None
 
-    def _refresh(self, access: Access, progress: Callable[[str], None]) -> str:
-        try:
-            account = self._storage.submit(lambda: self._cache().account).result()
-            if account and account != access.account:
-                raise RefreshError("This cache belongs to a different Gmail account.")
-            password = self._password_for(access)
-            if not password:
-                raise RefreshError("Select Connect and enter a Gmail app password.")
-            if self._cancelled.is_set():
-                return "Refresh cancelled."
+    def _profile_password(self, access: Access) -> str:
+        account = self._storage.submit(lambda: self._cache().account).result()
+        if account and account != access.account:
+            raise RefreshError("This cache belongs to a different Gmail account.")
+        password = self._password_for(access)
+        if not password:
+            raise RefreshError("Select Connect and enter a Gmail app password.")
+        return password
 
+    def _authenticate(self, inbox: GmailInbox, account: str, password: str) -> None:
+        try:
+            inbox.authenticate(account, password)
+        except RefreshError:
+            self._session_access = Access("")
+            raise
+        self._session_access = Access(account, password)
+
+    def _download(
+        self,
+        inbox: GmailInbox,
+        account: str,
+        folder: Folder,
+        progress: Callable[[str], None],
+    ) -> int:
+        if self._cancelled.is_set():
+            raise RefreshError("Refresh cancelled.")
+        scan = inbox.scan(folder.id)
+        self._storage.submit(lambda: self._cache().begin_scan(account)).result()
+        total = len(scan.uids)
+        progress(f"Downloading {folder.name} ({total} messages)…")
+        downloaded = 0
+        for batch in inbox.batches(scan, self._cancelled):
+            self._storage.submit(
+                lambda: self._cache().commit_batch(scan.uid_validity, batch, folder.id)
+            ).result()
+            downloaded += len(batch)
+            progress(f"Cached {downloaded} of {total} messages in {folder.name}…")
+        if self._cancelled.is_set():
+            raise RefreshError("Refresh cancelled.")
+        self._storage.submit(
+            lambda: self._cache().finish_scan(scan.uid_validity, folder.id)
+        ).result()
+        return downloaded
+
+    def _refresh(
+        self, access: Access, progress: Callable[[str], None], folder_id: str
+    ) -> MailboxResult:
+        try:
+            password = self._profile_password(access)
+            if self._cancelled.is_set():
+                return MailboxResult("Refresh cancelled.", online=False)
             with self._connect() as inbox:
-                try:
-                    inbox.authenticate(access.account, password)
-                except RefreshError:
-                    self._session_access = Access("")
-                    raise
-                self._session_access = Access(access.account, password)
-                if self._cancelled.is_set():
-                    return "Refresh cancelled."
-                scan = inbox.scan()
+                self._authenticate(inbox, access.account, password)
+                folders = inbox.list_folders()
+                available = {folder.id: folder for folder in folders}
+                folder = available.get(folder_id, Folder("inbox", "Inbox"))
+                downloaded = self._download(inbox, access.account, folder, progress)
                 self._storage.submit(
-                    lambda: self._cache().begin_scan(access.account)
+                    lambda: self._cache().save_folders(folders)
                 ).result()
                 credential_warning = ""
                 if access.remember and access.password:
@@ -202,32 +271,139 @@ class InboxService:
                         credential_warning = (
                             " Could not save to Windows Credential Locker."
                         )
-                progress(f"Downloading Inbox ({len(scan.uids)} messages)…")
-                downloaded = 0
-                for batch in inbox.batches(scan, self._cancelled):
-                    self._storage.submit(
-                        lambda: self._cache().commit_batch(scan.uid_validity, batch)
-                    ).result()
-                    downloaded += len(batch)
-                    progress(f"Cached {downloaded} of {len(scan.uids)} Inbox messages…")
-                if self._cancelled.is_set():
-                    return "Refresh cancelled."
-                self._storage.submit(
-                    lambda: self._cache().finish_scan(scan.uid_validity)
-                ).result()
-            return (
-                f"Inbox refreshed. {downloaded} current messages.{credential_warning}"
+            missing = (
+                "Selected folder is no longer listed by Gmail. "
+                if folder.id != folder_id
+                else ""
             )
-        except RefreshError as error:
-            return str(error)
-        except ssl.SSLCertVerificationError:
-            return "Could not verify Gmail’s TLS certificate."
-        except sqlite3.Error:
-            return "Could not write to the local Inbox cache."
-        except (OSError, imaplib.IMAP4.abort):
-            return "Could not reach Gmail or the connection was interrupted."
-        except (imaplib.IMAP4.error, ValueError, LookupError):
-            return "Gmail returned an unexpected Inbox response or message format."
+            return MailboxResult(
+                f"{missing}{folder.name} refreshed. {downloaded} current messages.{credential_warning}",
+                online=True,
+            )
+        except MAILBOX_ERRORS as error:
+            return self._mailbox_error(error)
+
+    def create_folder(self, account: str, name: str) -> Future[MailboxResult]:
+        return self._network.submit(self._create_folder, Access(account), name)
+
+    def _create_folder(self, access: Access, name: str) -> MailboxResult:
+        try:
+            password = self._profile_password(access)
+            with self._connect() as inbox:
+                self._authenticate(inbox, access.account, password)
+                folders = inbox.create_folder(name)
+        except MAILBOX_ERRORS as error:
+            return self._mailbox_error(error, action="Folder creation")
+        try:
+            self._storage.submit(lambda: self._cache().save_folders(folders)).result()
+        except (OSError, sqlite3.Error):
+            return MailboxResult(
+                "Gmail confirmed the folder. The local cache could not update. Refresh to see it.",
+                online=False,
+            )
+        return MailboxResult(f"Created Gmail folder “{name}”.", online=True)
+
+    def move_messages(
+        self,
+        account: str,
+        source: Folder,
+        destination: Folder,
+        messages: tuple[MessageSummary, ...],
+        progress: Callable[[str], None],
+    ) -> Future[MailboxResult]:
+        self._cancelled.clear()
+        return self._network.submit(
+            self._move_messages,
+            Access(account),
+            source,
+            destination,
+            messages,
+            progress,
+        )
+
+    def _move_messages(
+        self,
+        access: Access,
+        source: Folder,
+        destination: Folder,
+        messages: tuple[MessageSummary, ...],
+        progress: Callable[[str], None],
+    ) -> MailboxResult:
+        result = ""
+        try:
+            subjects = {}
+            epochs = set()
+            for message in messages:
+                parts = message.id.rsplit(":", 2)
+                folder_id = parts[0] if len(parts) == 3 else "inbox"
+                if folder_id != source.id:
+                    raise RefreshError(
+                        "The selection changed. Select the messages again."
+                    )
+                epoch, uid = map(int, parts[-2:])
+                epochs.add(epoch)
+                subjects[uid] = message.subject or "(No subject)"
+            if len(epochs) != 1:
+                raise RefreshError("The selection is out of date. Refresh first.")
+            password = self._profile_password(access)
+            with self._connect() as inbox:
+                self._authenticate(inbox, access.account, password)
+                observed = inbox.move(
+                    source.id, destination.id, epochs.pop(), tuple(subjects)
+                )
+                result = self._describe_move(observed, subjects, destination.name)
+                if all(state == "still in source" for state in observed.values()):
+                    return MailboxResult(result, online=True)
+                for folder in (source, destination):
+                    self._download(inbox, access.account, folder, progress)
+        except MAILBOX_ERRORS as error:
+            if result:
+                return MailboxResult(
+                    f"{result} The local cache did not finish updating. Refresh both folders.",
+                    online=False,
+                )
+            return self._mailbox_error(error, action="Move")
+        return MailboxResult(
+            result, online=all(state == "moved" for state in observed.values())
+        )
+
+    @staticmethod
+    def _describe_move(
+        observed: dict[int, MoveState], subjects: dict[int, str], destination: str
+    ) -> str:
+        moved = sum(state == "moved" for state in observed.values())
+        total = len(subjects)
+        if moved == total:
+            noun = "message" if total == 1 else "messages"
+            return f"Moved {total} {noun} to “{destination}” in Gmail."
+        details = "\n".join(
+            f"“{subject}” (UID {uid}): {observed[uid]}."
+            for uid, subject in subjects.items()
+        )
+        if all(state == "still in source" for state in observed.values()):
+            return f"Move failed. Gmail still shows the selection in the source folder.\n{details}"
+        return (
+            f"Gmail confirmed {moved} of {total} moves to “{destination}”. "
+            f"Check both folders before trying again.\n{details}"
+        )
+
+    @staticmethod
+    def _mailbox_error(error: Exception, *, action: str = "Refresh") -> MailboxResult:
+        if isinstance(error, MailboxOutcomeUnknown):
+            return MailboxResult(str(error), online=False)
+        if isinstance(error, MailboxRejected):
+            return MailboxResult(str(error), online=True)
+        if isinstance(error, RefreshError):
+            detail = str(error)
+        elif isinstance(error, ssl.SSLCertVerificationError):
+            detail = "Could not verify Gmail’s TLS certificate."
+        elif isinstance(error, sqlite3.Error):
+            detail = "Could not write to the local mail cache."
+        elif isinstance(error, (OSError, imaplib.IMAP4.abort)):
+            detail = "Could not reach Gmail or the connection was interrupted."
+        else:
+            detail = "Gmail returned an unexpected mailbox response or message format."
+        return MailboxResult(f"{action} failed. {detail}", online=False)
 
     def cancel(self) -> None:
         self._cancelled.set()

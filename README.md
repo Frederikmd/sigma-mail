@@ -1,9 +1,9 @@
 # Σ Mail
 
-Σ Mail is a PyQt6 email client. This increment downloads Gmail Inbox messages over
-read-only IMAP with TLS and saves headers and supported plain-text bodies in SQLite.
-The app opens the local Inbox and saved drafts on startup, including when the
-network is unavailable.
+Σ Mail is a PyQt6 email client. It downloads Gmail mail over IMAP with TLS and
+saves headers and supported plain-text bodies in SQLite. Cached folders and
+local drafts are available after an offline restart. Connect or refresh online
+to create Gmail folders and move messages.
 
 The composer can also submit through Gmail SMTP over TLS. Gmail acceptance adds
 the submitted snapshot to **Sent (local)**. Gmail webmail shows the provider's Sent
@@ -77,9 +77,9 @@ The default SQLite cache is in the Windows local application data directory for
 reuse that path for the offline restart. The cache contains mail and drafts in
 readable form.
 
-Refresh scans Inbox in batches. HTML-only bodies, attachments and bodies of messages
-larger than 2 MiB are outside this increment. Messages removed from Gmail Inbox remain
-readable from the cache and are marked **Cached only** after a complete refresh.
+Refresh scans the selected Gmail folder in batches. HTML-only bodies, attachments
+and bodies of messages larger than 2 MiB are outside this increment. Offline,
+messages previously removed from a Gmail folder can still appear as **Cached only**.
 
 Run `.\.venv\Scripts\python.exe -m sigma_mail --demo` to open the original fictional
 prototype with simulated actions. Its drafts and changes reset on exit.

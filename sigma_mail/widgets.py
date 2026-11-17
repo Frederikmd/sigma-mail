@@ -1,6 +1,6 @@
 """Mailbox presentation: supplied data in, stable IDs out; no storage access."""
 
-from PyQt6.QtCore import Qt, QSignalBlocker, pyqtSignal
+from PyQt6.QtCore import QItemSelectionModel, Qt, QSignalBlocker, pyqtSignal
 from PyQt6.QtGui import QAction, QCloseEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -54,9 +54,7 @@ class MailboxWindow(QMainWindow):
 
     def __init__(self, *, demo: bool = True) -> None:
         super().__init__()
-        self.setWindowTitle(
-            "Σ Mail - Fictional demo" if demo else "Σ Mail - Gmail Inbox"
-        )
+        self.setWindowTitle("Σ Mail - Fictional demo" if demo else "Σ Mail - Gmail")
         self.resize(1240, 820)
         self.setMinimumSize(940, 640)
 
@@ -70,7 +68,11 @@ class MailboxWindow(QMainWindow):
         self.messages.setHeaderLabels(["Sender / status", "Subject", "Date"])
         self.messages.setRootIsDecorated(False)
         self.messages.setItemsExpandable(False)
-        self.messages.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.messages.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+            if demo
+            else QAbstractItemView.SelectionMode.ExtendedSelection
+        )
         self.messages.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
@@ -146,8 +148,9 @@ class MailboxWindow(QMainWindow):
             search_controls.hide()
             simulation_controls.hide()
             self.new_action.setEnabled(False)
-            self.new_folder_action.setVisible(False)
-            self.refresh_action.setToolTip("Download the Gmail Inbox over IMAP.")
+            self.refresh_action.setToolTip(
+                "Refresh folders and download mail from Gmail."
+            )
         layout.addWidget(self.splitter, 1)
         self.setCentralWidget(central)
 
@@ -260,6 +263,7 @@ class MailboxWindow(QMainWindow):
             available_in_live = button.defaultAction() in (
                 self.reply_action,
                 self.forward_action,
+                self.move_action,
             )
             button.setVisible(not is_draft and (self._demo or available_in_live))
 
@@ -357,10 +361,14 @@ class MailboxWindow(QMainWindow):
         self, folders: tuple[Folder, ...], current_folder_id: str | None
     ) -> str | None:
         dialog = QDialog(self)
-        dialog.setWindowTitle("Move message (simulated)")
+        dialog.setWindowTitle(
+            "Move message (simulated)" if self._demo else "Move messages"
+        )
         layout = QVBoxLayout(dialog)
         label = self._plain_label(
             "Choose a destination folder. Drafts is not a destination."
+            if self._demo
+            else "Choose a destination Gmail folder."
         )
         layout.addWidget(label)
         choice = QComboBox()
@@ -383,7 +391,9 @@ class MailboxWindow(QMainWindow):
 
     def prompt_folder_name(self) -> str | None:
         name, accepted = QInputDialog.getText(
-            self, "New folder (simulated)", "Flat folder name:"
+            self,
+            "New folder (simulated)" if self._demo else "New folder",
+            "Flat folder name:",
         )
         return name if accepted else None
 
@@ -403,6 +413,21 @@ class MailboxWindow(QMainWindow):
             if item.data(0, Qt.ItemDataRole.UserRole) == message_id:
                 self.messages.setCurrentItem(item)
                 return
+
+    def restore_message_selection(self, selected_ids: set[str]) -> None:
+        with QSignalBlocker(self.messages):
+            first = None
+            for row in range(self.messages.topLevelItemCount()):
+                item = self.messages.topLevelItem(row)
+                if item.data(0, Qt.ItemDataRole.UserRole) in selected_ids:
+                    if first is None:
+                        first = item
+                    item.setSelected(True)
+            if first is not None:
+                self.messages.setCurrentItem(
+                    first, 0, QItemSelectionModel.SelectionFlag.NoUpdate
+                )
+        self._update_message_list_state()
 
     @staticmethod
     def _plain_label(text: str) -> QLabel:
@@ -444,6 +469,8 @@ class MailboxWindow(QMainWindow):
             if counts is not None:
                 total, unread = counts[folder.id]
                 text = f"{folder.name} ({total}; {unread} unread)"
+            if not folder.provider_present:
+                text += " · Cached only"
             item = QListWidgetItem(text)
             item.setToolTip(text)
             item.setData(Qt.ItemDataRole.UserRole, folder.id)
@@ -581,7 +608,7 @@ class MailboxWindow(QMainWindow):
             )
         if not summary.provider_present:
             self.content_state.setText(
-                f"Cached only · No longer in Gmail Inbox. {self.content_state.text()}"
+                f"Cached only · No longer in this Gmail folder. {self.content_state.text()}"
             )
 
     def _folder_changed(

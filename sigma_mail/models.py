@@ -10,6 +10,7 @@ class Folder:
     id: str
     name: str
     role: Literal["mail", "drafts", "sent", "trash"] = "mail"
+    provider_present: bool = True
 
 
 @dataclass(frozen=True)
