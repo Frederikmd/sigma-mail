@@ -95,6 +95,7 @@ class MailboxWindow(QMainWindow):
 
         self.list_state = self._plain_label("")
         self._unselected_list_state = ""
+        self._cache_coverage = ""
         self.messages.itemSelectionChanged.connect(self._update_message_list_state)
         self.subject = self._plain_label("No message selected")
         subject_font = self.subject.font()
@@ -460,11 +461,15 @@ class MailboxWindow(QMainWindow):
         self.search_requested.emit(self.search_input.text())
 
     def show_search_results(
-        self, messages: tuple[MessageSummary, ...], query: str
+        self,
+        messages: tuple[MessageSummary, ...],
+        query: str,
+        *,
+        missing_bodies: int = 0,
     ) -> None:
         with QSignalBlocker(self.folders):
             self.folders.setCurrentRow(-1)
-        self.show_messages(messages, False, query=query)
+        self.show_messages(messages, False, query=query, missing_bodies=missing_bodies)
 
     def select_message(self, message_id: str) -> None:
         for row in range(self.messages.topLevelItemCount()):
@@ -548,6 +553,7 @@ class MailboxWindow(QMainWindow):
         folder_selected: bool,
         *,
         query: str | None = None,
+        missing_bodies: int = 0,
     ) -> None:
         self.messages.clear()
         for message in messages:
@@ -583,6 +589,10 @@ class MailboxWindow(QMainWindow):
         if messages:
             state += " · Select one to read"
         self._unselected_list_state = state
+        self._cache_coverage = ""
+        if missing_bodies:
+            noun = "message has" if missing_bodies == 1 else "messages have"
+            self._cache_coverage = f" · Incomplete cache: {missing_bodies} cached {noun} no body to search."
         self._update_message_list_state()
 
     def _message_count_text(self) -> str:
@@ -592,9 +602,10 @@ class MailboxWindow(QMainWindow):
 
     def _update_message_list_state(self) -> None:
         if self.messages.selectedItems():
-            self.list_state.setText(self._message_count_text())
+            state = self._message_count_text()
         else:
-            self.list_state.setText(self._unselected_list_state)
+            state = self._unselected_list_state
+        self.list_state.setText(state + self._cache_coverage)
 
     def show_no_selection(self) -> None:
         self.subject.setText("No message selected")

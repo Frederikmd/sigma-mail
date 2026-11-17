@@ -7,6 +7,8 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -35,6 +37,10 @@ class SendingTest(unittest.TestCase):
         )
         credentials.start()
         self.addCleanup(credentials.stop)
+        imap = patch("sigma_mail.gmail_imap.imaplib.IMAP4_SSL")
+        self.imap = imap.start()
+        self.imap.return_value.list.return_value = ("OK", [])
+        self.addCleanup(imap.stop)
         self.draft = Draft(
             "draft-test",
             "",
@@ -181,6 +187,7 @@ class SendingTest(unittest.TestCase):
                     .blocked
                 )
             session.assert_called_once()
+            self.imap.assert_not_called()
         self.assertEqual(
             self.service.read_draft(self.draft.id).result(timeout=5),
             replace(self.draft, sender="account-a@example.org"),
@@ -206,3 +213,82 @@ class SendingTest(unittest.TestCase):
                 .blocked
             )
             session.assert_called_once()
+            self.imap.assert_not_called()
+
+    def test_accepted_sent_reconciles_by_exact_message_id_after_restart(self) -> None:
+        smtp = self._server()
+        imap = self.imap.return_value
+        mail_folder = '"[GoogleMail]/Gesendet"'
+        imap.list.return_value = (
+            "OK",
+            [rb'(\HasNoChildren \sEnT) "/" ' + mail_folder.encode()],
+        )
+        imap.select.return_value = ("OK", [])
+        imap.response.return_value = ("UIDVALIDITY", [b"5"])
+        exact_visible = False
+
+        def sent_message_id():
+            message = BytesParser(policy=policy.default).parsebytes(
+                smtp.send.call_args.args[0][:-3]
+            )
+            return str(message["Message-ID"])
+
+        def uid(command, *args):
+            if command == "SEARCH" and args[1:] == ("ALL",):
+                return "OK", [b""]
+            if command == "SEARCH":
+                self.assertEqual(
+                    args, (None, "HEADER", "Message-ID", f'"{sent_message_id()}"')
+                )
+                return "OK", [b"1 2" if exact_visible else b"1"]
+            self.assertEqual(command, "FETCH")
+            uid_value = int(args[0])
+            header = (
+                sent_message_id()
+                if uid_value == 2
+                else f"<prefix-{sent_message_id()[1:]}"
+            )
+            body = f"Message-ID: {header}\r\n\r\nSent fixture".encode()
+            metadata = (
+                f"{uid_value} (UID {uid_value} FLAGS (\\Seen) X-GM-MSGID {100 + uid_value} "
+                f'INTERNALDATE "01-Nov-2026 12:00:00 +0000" RFC822.SIZE {len(body)}'
+            ).encode()
+            return "OK", [(metadata, body), b")"]
+
+        imap.uid.side_effect = uid
+        with patch("sigma_mail.inbox_service.gmail_session") as session:
+            session.return_value.__enter__.return_value = smtp
+            accepted = self.service.send_draft(self.draft, None).result(5)
+            self.assertEqual(accepted.submission.state, "accepted")
+            self.assertIn("not yet confirmed", accepted.sent_status)
+            self.assertIsNone(
+                self.service.snapshot().result(5).sent[0].gmail_message_id
+            )
+            exact_visible = True
+            with closing(InboxService(self.path)) as restarted:
+                refreshed = restarted.refresh(
+                    Access("account-a@example.org", "fixture"), lambda _: None
+                ).result(5)
+                self.assertIn("Gmail Sent: 1 confirmed, 0 awaiting", refreshed.message)
+                sent = restarted.snapshot().result(5).sent
+                self.assertEqual(
+                    [(item.id, item.gmail_message_id) for item in sent],
+                    [(self.draft.id, "102")],
+                )
+            session.assert_called_once()
+        imap.select.assert_any_call(mail_folder, readonly=True)
+        smtp.send.assert_called_once()
+
+    def test_sent_connection_failure_keeps_smtp_acceptance(self) -> None:
+        server = self._server()
+        self.imap.side_effect = OSError("fixture disconnected")
+        with patch("sigma_mail.inbox_service.gmail_session") as session:
+            session.return_value.__enter__.return_value = server
+            result = self.service.send_draft(self.draft, None).result(5)
+            self.assertEqual(result.submission.state, "accepted")
+            self.assertIn("not yet confirmed", result.sent_status)
+            self.assertTrue(result.blocked)
+            server.send.assert_called_once()
+        snapshot = self.service.snapshot().result(5)
+        self.assertEqual(snapshot.drafts, ())
+        self.assertEqual([item.id for item in snapshot.sent], [self.draft.id])

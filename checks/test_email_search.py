@@ -3,6 +3,7 @@ import os
 import time
 import unittest
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,7 +12,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from checks.search_fixture import SearchGate, no_network, seed_cache
-from sigma_mail.inbox_cache import InboxCache
+from sigma_mail.inbox_cache import CachedMessage, InboxCache
 from sigma_mail.inbox_controller import InboxController
 from sigma_mail.inbox_service import InboxService
 from sigma_mail.models import Draft, Submission
@@ -159,13 +160,33 @@ class EmailSearchChecks(unittest.TestCase):
         with closing(InboxCache(self.path)) as cache:
             cache.save_draft(sent)
             cache.save_draft(draft)
-            cache.begin_submission("attempt", sent)
+            cache.begin_submission("attempt", sent, "<search-fixture@example.org>")
             cache.record_submission("attempt", Submission("accepted", "Accepted"))
         with self._mailbox() as (_, window):
             self._search(window, 'body:"local only token"')
             self._wait_for(lambda: self._subjects(window) == {"Saved sent copy"})
             window.select_message(sent.id)
             self._wait_for(lambda: window.body.toPlainText() == sent.body)
+
+    def test_incomplete_cache_is_visible_on_matches_and_no_results(self) -> None:
+        with closing(InboxCache(self.path)) as cache:
+            summary = cache.snapshot().messages[0]
+            cache.begin_scan(cache.account)
+            cache.commit_batch(
+                1, [(5, CachedMessage(replace(summary, id="1:5"), None))]
+            )
+        with self._mailbox() as (_, window):
+            self._search(window, 'body:"archive"')
+            self._wait_for(lambda: self._subjects(window) == {"S-D"})
+            self.assertIn("Incomplete cache: 1", window.list_state.text())
+            window.select_message("1:4")
+            self.assertIn("Incomplete cache: 1", window.list_state.text())
+            self._search(window, "body:/[/")
+            self._wait_for(lambda: "Invalid query" in window.search_status.text())
+            self.assertIn("Incomplete cache: 1", window.list_state.text())
+            self._search(window, 'body:"nothing here"')
+            self._wait_for(lambda: "No results" in window.list_state.text())
+            self.assertIn("Incomplete cache: 1", window.list_state.text())
 
     @contextmanager
     def _mailbox(self):

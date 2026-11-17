@@ -164,7 +164,11 @@ class LocalDraftController(QObject):
         if result.submission is None:
             status = f"Message not submitted. {result.error}"
         else:
-            status = " ".join(filter(None, (result.submission.message, result.error)))
+            status = " ".join(
+                filter(
+                    None, (result.submission.message, result.error, result.sent_status)
+                )
+            )
         self.window.save_status.setText(status)
         self.saved.emit()
         if (

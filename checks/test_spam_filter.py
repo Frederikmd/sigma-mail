@@ -142,14 +142,30 @@ class SpamIngestionChecks(unittest.TestCase):
                 result = self.refresh(service)
             self.assertIn("Spam filtering unavailable", result.message)
             controller = self.controller(service, online=True)
+            self.assertCountEqual(self.identities(controller, "inbox"), ["10", "20"])
             self.assertCountEqual(
-                self.identities(controller, "inbox"), ["10", "20", "30", "40", "50"]
+                self.identities(controller, JUNK_ID), ["30", "40", "50"]
             )
             self.assertEqual(self.identities(controller, "spam"), [])
+            junk = next(
+                mail
+                for mail in controller._folder_messages(JUNK_ID)
+                if mail.gmail_message_id == "30"
+            )
+            self.assertEqual(
+                service.read_body(junk.id).result(5).text, "Downloaded body 30"
+            )
+            with closing(InboxService(self.path)) as offline:
+                offline_controller = self.controller(offline, online=False)
+                self.assertCountEqual(
+                    self.identities(offline_controller, JUNK_ID), ["30", "40", "50"]
+                )
+                offline.correct_spam(junk, True).result(5)
             with patch("sigma_mail.inbox_service.predict", side_effect=self.classify):
                 self.refresh(service)
             controller._snapshot = service.snapshot().result(5)
             self.assertCountEqual(self.identities(controller, "spam"), ["30", "50"])
+            self.assertEqual(self.identities(controller, JUNK_ID), [])
             self.assertEqual(self.server.writes, [])
 
     def test_actions_use_remote_mailbox_and_uid_from_local_views(self):

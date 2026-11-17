@@ -46,7 +46,11 @@ def gmail_session(account: str, password: str) -> Iterator[smtplib.SMTP_SSL]:
 
 
 def prepare_message(
-    account: str, draft: Draft, recipients: ParsedRecipients
+    account: str,
+    draft: Draft,
+    recipients: ParsedRecipients,
+    *,
+    message_id: str | None = None,
 ) -> tuple[tuple[str, ...], bytes]:
     message = EmailMessage(policy=policy.SMTP)
     message["From"] = account
@@ -56,7 +60,7 @@ def prepare_message(
         message["Cc"] = ", ".join(recipients.cc)
     message["Subject"] = draft.subject
     message["Date"] = formatdate()
-    message["Message-ID"] = make_msgid(domain=account.rsplit("@", 1)[-1])
+    message["Message-ID"] = message_id or make_msgid(domain=account.rsplit("@", 1)[-1])
     if draft.references:
         message["References"] = " ".join(draft.references)
     message.set_content(draft.body, cte="quoted-printable")

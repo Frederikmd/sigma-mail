@@ -21,14 +21,18 @@ $env:SIGMA_MAIL_SPAM_PREPROCESSING = 'E:\Machine Learning\distilbert-email-exper
 Refreshing Inbox downloads both Gmail Inbox and the Gmail Spam mailbox identified
 by IMAP's `\Junk` attribute. Gmail's label is kept separate from the local spam
 decision. Local Inbox shows mail classified as Not spam, whitelisted mail, and
-incoming mail that could not yet be classified. **Spam (local)** shows only mail
-classified as Spam or manually marked as spam. Neither classification nor manual
-correction changes Gmail folder membership.
+unclassified Gmail Inbox mail. **Gmail Spam (unclassified)** keeps unclassified
+Junk mail in its original context. **Spam (local)** shows mail classified as Spam
+or manually marked as spam. These local decisions do not change Gmail membership.
 
 The separate CPU process uses local files only and has a 120-second deadline per
 batch. Missing dependencies, weights or inference failures leave mail readable
-and report that filtering is unavailable. HTML-only and oversized bodies remain
-unavailable for classification.
+and report that filtering is unavailable. Body extraction prefers usable plain
+text, falls back to visible HTML text, and excludes attachments and nested emails.
+Oversized bodies remain unavailable for classification.
+
+Proposed improvement: evaluate sender reputation separately before considering
+whether to add it to the spam model.
 
 **Sender whitelist** adds or removes one parsed address at a time. Matching keeps
 the local part exact and normalizes the domain. Whitelisted senders bypass inference.
@@ -41,13 +45,15 @@ Weights, training data, experiment caches and personal input files stay outside
 this repository. Git ignore rules also exclude common model and experiment artifacts.
 
 Σ Mail is a PyQt6 email client. It downloads Gmail mail over IMAP with TLS and
-saves headers and supported plain-text bodies in SQLite. Cached folders and
+saves headers and supported bodies as text in SQLite. Cached folders and
 local drafts are available after an offline restart. Connect or refresh online
 to create Gmail folders and move messages.
 
 The composer can also submit through Gmail SMTP over TLS. Gmail acceptance adds
-the submitted snapshot to **Sent (local)**. Gmail webmail shows the provider's Sent
-folder. Delivery is checked in the recipient's mailbox.
+the submitted snapshot to **Sent (local)**. The client checks Gmail's Sent mailbox
+for the same Message-ID and reports confirmation separately. Refreshing Inbox can
+check again if the copy was not visible. This check never resends the message.
+Delivery is checked in the recipient's mailbox.
 
 ## Start in Windows PowerShell
 
@@ -80,7 +86,8 @@ Use **Basic** to search sender and recipient names and addresses, including
 available CC and BCC, or available body text. Basic treats characters such as
 `.` and `*` literally. Search covers cached Gmail mail across folders and local
 Sent copies. Drafts are excluded. Search works offline, with results limited
-to mail and bodies stored on this device.
+to mail and bodies stored on this device. **Incomplete cache** indicates that
+some cached messages have no searchable body.
 
 Use **Advanced** for field-specific conditions and combinations.
 
@@ -141,7 +148,7 @@ The default SQLite cache is in the Windows local application data directory for
 reuse that path for the offline restart. The cache contains mail and drafts in
 readable form.
 
-Refresh scans the selected Gmail folder in batches. HTML-only bodies, attachments
+Refresh scans the selected Gmail folder in batches. Attachments
 and bodies of messages larger than 2 MiB are outside this increment. Offline,
 messages previously removed from a Gmail folder can still appear as **Cached only**.
 

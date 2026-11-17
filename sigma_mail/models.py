@@ -95,6 +95,7 @@ class SendResult:
     error: str = ""
     saved_draft: Draft | None = None
     blocked: bool = False
+    sent_status: str = ""
 
 
 @dataclass(frozen=True)
