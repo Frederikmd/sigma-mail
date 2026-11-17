@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from email import policy
 from email.errors import HeaderParseError
+from email.headerregistry import Address
 from email.parser import Parser
 
 from .models import Draft, FieldError
@@ -32,6 +33,18 @@ def has_header_controls(value: str) -> bool:
 
 def parse_recipients(value: str) -> tuple[str, ...]:
     """Parse comma-separated mailboxes, then check each local part and domain."""
+    return tuple(str(address) for address in _parse_addresses(value))
+
+
+def recipient_keys(value: str) -> tuple[str, ...]:
+    """Match parsed mailboxes by exact local part and normalized domain."""
+    return tuple(
+        f"{address.username}@{address.domain.lower()}"
+        for address in _parse_addresses(value)
+    )
+
+
+def _parse_addresses(value: str) -> tuple[Address, ...]:
     if has_header_controls(value):
         raise ValueError("Line breaks and control characters are not allowed.")
     value = value.strip()
@@ -71,10 +84,9 @@ def parse_recipients(value: str) -> tuple[str, ...]:
             or any(not DOMAIN_LABEL.fullmatch(label) for label in labels)
         ):
             raise ValueError(
-                "Use an address with a dotted domain, such as "
-                "john.doe@example.org."
+                "Use an address with a dotted domain, such as " "john.doe@example.org."
             )
-    return tuple(str(address) for address in addresses)
+    return addresses
 
 
 def validate_submission(draft: Draft) -> ParsedRecipients | FieldError:

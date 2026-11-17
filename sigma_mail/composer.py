@@ -24,6 +24,9 @@ class ComposerWindow(QWidget):
     save_requested = pyqtSignal()
     send_requested = pyqtSignal()
     template_requested = pyqtSignal(str)
+    save_template_requested = pyqtSignal()
+    manage_templates_requested = pyqtSignal()
+    recipients_changed = pyqtSignal()
     content_changed = pyqtSignal()
     close_requested = pyqtSignal(object)
     closed = pyqtSignal()
@@ -63,6 +66,8 @@ class ComposerWindow(QWidget):
         ):
             field.setAccessibleName(title.replace("&", "").rstrip(":"))
             field.textChanged.connect(lambda: self.content_changed.emit())
+            if key != "subject":
+                field.textChanged.connect(lambda: self.recipients_changed.emit())
             panel = QWidget()
             row = QVBoxLayout(panel)
             row.setContentsMargins(0, 0, 0, 0)
@@ -96,12 +101,35 @@ class ComposerWindow(QWidget):
         self.templates = QComboBox()
         self.templates.setAccessibleName("Template")
         template_label.setBuddy(self.templates)
-        self.apply_button = QPushButton("Apply template")
+        self.apply_button = QPushButton("Apply template" if demo else "Use template")
         self.apply_button.clicked.connect(self._request_template)
         template_row.addWidget(template_label)
         template_row.addWidget(self.templates, 1)
         template_row.addWidget(self.apply_button)
+        self.save_template_button = QPushButton("Save as template")
+        self.save_template_button.clicked.connect(self.save_template_requested.emit)
+        template_row.addWidget(self.save_template_button)
+        self.manage_templates_button = QPushButton("Manage templates")
+        self.manage_templates_button.clicked.connect(
+            self.manage_templates_requested.emit
+        )
+        template_row.addWidget(self.manage_templates_button)
         layout.addWidget(template_panel)
+
+        self.suggestion_panel = QWidget()
+        suggestion_row = QHBoxLayout(self.suggestion_panel)
+        suggestion_row.setContentsMargins(0, 0, 0, 0)
+        suggestion_label = QLabel("S&uggested template:")
+        self.suggestions = QComboBox()
+        self.suggestions.setAccessibleName("Suggested template")
+        suggestion_label.setBuddy(self.suggestions)
+        self.use_suggestion_button = QPushButton("Use suggestion")
+        self.use_suggestion_button.clicked.connect(self._request_suggestion)
+        suggestion_row.addWidget(suggestion_label)
+        suggestion_row.addWidget(self.suggestions, 1)
+        suggestion_row.addWidget(self.use_suggestion_button)
+        layout.addWidget(self.suggestion_panel)
+        self.suggestion_panel.hide()
 
         self.save_status = QLabel()
         self.save_status.setWordWrap(True)
@@ -120,8 +148,11 @@ class ComposerWindow(QWidget):
         buttons.addWidget(self.close_button)
         layout.addLayout(buttons)
         if not demo:
-            template_panel.hide()
             self.mode_status.hide()
+            self.apply_button.setEnabled(False)
+        else:
+            self.save_template_button.hide()
+            self.manage_templates_button.hide()
         self.setStyleSheet(
             "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus "
             "{ border: 2px solid #365779; }"
@@ -156,10 +187,26 @@ class ComposerWindow(QWidget):
         self.body_field.setPlainText(body)
 
     def show_templates(self, templates: tuple[MailTemplate, ...]) -> None:
-        self.templates.clear()
+        self._set_template_choices(self.templates, templates)
+        self.apply_button.setEnabled(
+            bool(templates) and not self.subject_field.isReadOnly()
+        )
+
+    def show_suggestions(self, templates: tuple[MailTemplate, ...]) -> None:
+        self._set_template_choices(self.suggestions, templates)
+        self.suggestion_panel.setVisible(bool(templates))
+
+    @staticmethod
+    def _set_template_choices(
+        choice: QComboBox, templates: tuple[MailTemplate, ...]
+    ) -> None:
+        selected = choice.currentData()
+        choice.clear()
         for template in templates:
-            self.templates.addItem(template.name, template.id)
-        self.apply_button.setEnabled(bool(templates))
+            choice.addItem(template.name, template.id)
+        index = choice.findData(selected)
+        if index >= 0:
+            choice.setCurrentIndex(index)
 
     def show_simulation(self, offline: bool) -> None:
         mode = "Simulated offline" if offline else "Simulated online"
@@ -180,6 +227,11 @@ class ComposerWindow(QWidget):
         for field in (self.to_field, self.cc_field, self.bcc_field, self.subject_field):
             field.setReadOnly(read_only)
         self.body_field.setReadOnly(read_only)
+        if not self._demo:
+            self.templates.setEnabled(not read_only)
+            self.apply_button.setEnabled(not read_only and self.templates.count() > 0)
+            self.save_template_button.setEnabled(not read_only)
+            self.suggestion_panel.setEnabled(not read_only)
 
     def clear_field_errors(self) -> None:
         for error in self.field_errors.values():
@@ -239,6 +291,11 @@ class ComposerWindow(QWidget):
 
     def _request_template(self) -> None:
         template_id = self.templates.currentData()
+        if template_id is not None:
+            self.template_requested.emit(template_id)
+
+    def _request_suggestion(self) -> None:
+        template_id = self.suggestions.currentData()
         if template_id is not None:
             self.template_requested.emit(template_id)
 

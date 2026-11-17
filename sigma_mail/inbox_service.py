@@ -26,18 +26,25 @@ from .gmail_smtp import (
     prepare_message,
     submit,
 )
-from .inbox_cache import DraftConflict, InboxCache, InboxSnapshot, SubmissionBlocked
+from .inbox_cache import (
+    DraftConflict,
+    InboxCache,
+    InboxSnapshot,
+    SubmissionBlocked,
+    TemplateConflict,
+)
 from .models import (
     ContentResult,
     Draft,
     DraftSaved,
     FieldError,
     Folder,
+    MailTemplate,
     MessageSummary,
     SendResult,
 )
 from .models import StorageFailure, Submission
-from .validation import validate_submission
+from .validation import has_header_controls, recipient_keys, validate_submission
 
 MAILBOX_ERRORS = (
     RefreshError,
@@ -78,6 +85,51 @@ class InboxService:
 
     def snapshot(self) -> Future[InboxSnapshot]:
         return self._storage.submit(lambda: self._cache().snapshot())
+
+    def list_templates(self) -> Future[tuple[MailTemplate, ...] | StorageFailure]:
+        def read() -> tuple[MailTemplate, ...] | StorageFailure:
+            try:
+                return self._cache().list_templates()
+            except (OSError, sqlite3.Error, ValueError):
+                return StorageFailure("Could not load templates from local storage.")
+
+        return self._storage.submit(read)
+
+    def save_template(
+        self, template: MailTemplate, addresses: str, *, create: bool
+    ) -> Future[MailTemplate | StorageFailure]:
+        def save() -> MailTemplate | StorageFailure:
+            name = template.name.strip()
+            if not name or has_header_controls(name):
+                return StorageFailure("Enter a template name on one line.")
+            if has_header_controls(template.subject):
+                return StorageFailure("Enter a subject on one line.")
+            try:
+                recipients = tuple(dict.fromkeys(recipient_keys(addresses)))
+            except ValueError as error:
+                return StorageFailure(f"Check the recipient addresses. {error}")
+            clean = replace(template, name=name, recipients=recipients)
+            try:
+                self._cache().save_template(clean, create=create)
+            except TemplateConflict as error:
+                return StorageFailure(str(error))
+            except (OSError, sqlite3.Error, ValueError):
+                return StorageFailure("Could not save the template to local storage.")
+            return clean
+
+        return self._storage.submit(save)
+
+    def delete_template(self, template_id: str) -> Future[StorageFailure | None]:
+        def delete() -> StorageFailure | None:
+            try:
+                self._cache().delete_template(template_id)
+            except (OSError, sqlite3.Error):
+                return StorageFailure(
+                    "Could not delete the template from local storage."
+                )
+            return None
+
+        return self._storage.submit(delete)
 
     def read_draft(self, draft_id: str) -> Future[Draft | None | StorageFailure]:
         def read() -> Draft | None | StorageFailure:

@@ -24,6 +24,7 @@ from .models import (
     MissingContent,
     StorageFailure,
 )
+from .template_controller import TemplateController
 from .validation import parse_recipients
 from .widgets import MailboxWindow
 
@@ -40,6 +41,7 @@ class InboxController(QObject):
         super().__init__(window)
         self._service = service
         self._window = window
+        self._templates = TemplateController(service, window)
         self._account = ""
         self._snapshot = InboxSnapshot("", ())
         self._folder_id = "inbox"
@@ -67,6 +69,9 @@ class InboxController(QObject):
         window.set_read_requested.connect(self.set_selected_read)
         window.delete_requested.connect(self.trash_selected)
         window.new_requested.connect(self.new_draft)
+        window.manage_templates_action.triggered.connect(
+            lambda: self._templates.manage(window)
+        )
         window.edit_draft_requested.connect(self.open_selected_draft)
         window.reply_requested.connect(lambda: self._compose_from_selection("reply"))
         window.forward_requested.connect(
@@ -529,6 +534,7 @@ class InboxController(QObject):
         editor = LocalDraftController(
             self._service, window, draft, saved=saved, blocked=blocked
         )
+        self._templates.attach_composer(window)
         self._editors[draft.id] = editor
         editor.saved.connect(self.start)
         editor.close_aborted.connect(lambda: self._abort_waiting_for_editor(draft.id))
