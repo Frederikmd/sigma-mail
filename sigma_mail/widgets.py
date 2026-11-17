@@ -257,7 +257,11 @@ class MailboxWindow(QMainWindow):
         self.edit_draft_action.setEnabled(is_draft)
         self.open_draft_button.setVisible(is_draft)
         for button in self.message_action_buttons:
-            button.setVisible(self._demo and not is_draft)
+            available_in_live = button.defaultAction() in (
+                self.reply_action,
+                self.forward_action,
+            )
+            button.setVisible(not is_draft and (self._demo or available_in_live))
 
     def _search_controls(self) -> QWidget:
         panel = QWidget()
@@ -535,8 +539,9 @@ class MailboxWindow(QMainWindow):
             and result.completeness == "complete"
             and not summary.is_draft
         )
-        self.reply_action.setEnabled(self._demo and can_quote)
-        self.forward_action.setEnabled(self._demo and can_quote)
+        has_reply_address = bool(summary.reply_to or summary.sender)
+        self.reply_action.setEnabled(can_quote and has_reply_address)
+        self.forward_action.setEnabled(can_quote)
         for action in (self.reply_action, self.forward_action):
             action.setToolTip("Requires a downloaded message with a complete body.")
         self._show_draft_controls(summary.is_draft)
@@ -561,6 +566,19 @@ class MailboxWindow(QMainWindow):
             self.content_state.setText(f"Storage error: {result.reason}")
         elif result is None:
             self.content_state.setText("Loading cached body…")
+        if (
+            not self._demo
+            and not summary.is_draft
+            and result is not None
+            and not can_quote
+        ):
+            self.content_state.setText(
+                f"{self.content_state.text()} Reply and Forward need the full cached body."
+            )
+        elif not self._demo and can_quote and not has_reply_address:
+            self.content_state.setText(
+                f"{self.content_state.text()} Reply needs a cached sender or Reply-To address."
+            )
         if not summary.provider_present:
             self.content_state.setText(
                 f"Cached only · No longer in Gmail Inbox. {self.content_state.text()}"

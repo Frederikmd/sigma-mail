@@ -1,5 +1,6 @@
 """Draft lifecycle, content prefills and template application."""
 
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Literal
@@ -25,9 +26,7 @@ def prepare_draft(
 
     headers = source.headers
     if mode == "reply":
-        subject = headers.subject
-        if not subject.casefold().startswith("re:"):
-            subject = f"Re: {subject}"
+        subject = re.sub(r"^(?:\s*re:\s*)+", "", headers.subject, flags=re.IGNORECASE)
         references = headers.references
         if headers.internet_message_id:
             references += (headers.internet_message_id,)
@@ -35,15 +34,15 @@ def prepare_draft(
         return replace(
             draft,
             to=headers.reply_to or headers.sender,
-            subject=subject,
+            subject=f"Re: {subject}",
             body=f"\n\nOn {headers.date:%d %b %Y, %H:%M}, {headers.sender} wrote:\n"
             f"{quotation}",
             references=references,
         )
 
-    subject = headers.subject
-    if not subject.casefold().startswith(("fwd:", "fw:")):
-        subject = f"Fwd: {subject}"
+    subject = re.sub(
+        r"^(?:\s*(?:fwd|fw):\s*)+", "", headers.subject, flags=re.IGNORECASE
+    )
     forwarded_headers = [
         "Forwarded message:",
         f"From: {headers.sender}",
@@ -59,7 +58,7 @@ def prepare_draft(
     )
     # BCC is deliberately excluded from destinations and forwarded headers.
     body = "\n\n" + "\n".join(forwarded_headers) + "\n\n" + source.text
-    return replace(draft, subject=subject, body=body)
+    return replace(draft, subject=f"Fwd: {subject}", body=body)
 
 
 class ComposerController:

@@ -45,17 +45,17 @@ def parse_recipients(value: str) -> tuple[str, ...]:
             group.display_name is not None for group in header.groups
         ):
             raise ValueError(
-                "Use comma-separated addresses, such as daniel.frost@example.org."
+                "Use comma-separated addresses, such as john.doe@example.org."
             )
         addresses = header.addresses
     except (IndexError, TypeError, AttributeError, HeaderParseError) as error:
         # Python 3.11's tolerant parser can raise IndexError for an unfinished '@'.
         raise ValueError(
-            "Enter a complete address, such as daniel.frost@example.org."
+            "Enter a complete address, such as john.doe@example.org."
         ) from error
 
     if not addresses:
-        raise ValueError("Enter a complete address, such as daniel.frost@example.org.")
+        raise ValueError("Enter a complete address, such as john.doe@example.org.")
     for address in addresses:
         if has_header_controls(str(address)):
             raise ValueError("Decoded display names cannot contain control characters.")
@@ -72,7 +72,7 @@ def parse_recipients(value: str) -> tuple[str, ...]:
         ):
             raise ValueError(
                 "Use an address with a dotted domain, such as "
-                "daniel.frost@example.org."
+                "john.doe@example.org."
             )
     return tuple(str(address) for address in addresses)
 
