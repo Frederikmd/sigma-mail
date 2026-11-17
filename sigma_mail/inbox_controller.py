@@ -64,6 +64,8 @@ class InboxController(QObject):
         window.refresh_action.triggered.connect(self.refresh)
         window.new_folder_requested.connect(self.new_folder)
         window.move_requested.connect(self.move_selected)
+        window.set_read_requested.connect(self.set_selected_read)
+        window.delete_requested.connect(self.trash_selected)
         window.new_requested.connect(self.new_draft)
         window.edit_draft_requested.connect(self.open_selected_draft)
         window.reply_requested.connect(lambda: self._compose_from_selection("reply"))
@@ -174,7 +176,9 @@ class InboxController(QObject):
         return tuple(
             folder
             for folder in (self._inbox, *self._snapshot.folders)
-            if folder.provider_present and folder.id != self._folder_id
+            if folder.role == "mail"
+            and folder.provider_present
+            and folder.id != self._folder_id
         )
 
     def _selected_ids(self) -> tuple[str, ...]:
@@ -188,28 +192,52 @@ class InboxController(QObject):
             self._online
             and not self._network_unavailable()
             and not self._refreshing
+            and not self._status_after_load
             and not self._closing
             and bool(self._account)
         )
 
-    def _can_move(self) -> bool:
+    def _mutable_selection(self) -> tuple[Folder, tuple[MessageSummary, ...]] | None:
         source = self._mail_folder(self._folder_id)
-        selected = self._selected_ids()
+        if (
+            not self._folder_actions_available()
+            or source is None
+            or not source.provider_present
+        ):
+            return None
+        messages = tuple(
+            self._messages[message_id] for message_id in self._selected_ids()
+        )
+        if not messages or not all(mail.provider_present for mail in messages):
+            return None
+        return source, messages
+
+    def _trash_available(self) -> bool:
         return (
-            self._folder_actions_available()
-            and source is not None
-            and source.provider_present
-            and bool(selected)
-            and all(
-                self._messages[message_id].provider_present for message_id in selected
+            sum(
+                folder.role == "trash" and folder.provider_present
+                for folder in self._snapshot.folders
             )
-            and bool(self._move_destinations())
+            == 1
         )
 
     def _update_folder_actions(self) -> None:
         available = self._folder_actions_available()
+        selection = self._mutable_selection()
+        from_mail = selection is not None and selection[0].role == "mail"
+        messages = selection[1] if selection is not None else ()
+        trash_available = self._trash_available()
         self._window.new_folder_action.setEnabled(available)
-        self._window.move_action.setEnabled(self._can_move())
+        self._window.move_action.setEnabled(
+            from_mail and bool(self._move_destinations())
+        )
+        self._window.delete_action.setEnabled(from_mail and trash_available)
+        self._window.mark_read_action.setEnabled(
+            any(not mail.is_read for mail in messages)
+        )
+        self._window.mark_unread_action.setEnabled(
+            any(mail.is_read for mail in messages)
+        )
         self._window.new_folder_action.setToolTip(
             "Create a folder in Gmail."
             if available
@@ -220,6 +248,19 @@ class InboxController(QObject):
             if available
             else "Move requires Gmail online."
         )
+        offline_hint = "Changing read status requires Gmail online."
+        self._window.mark_read_action.setToolTip(
+            "Mark the selected messages as read." if available else offline_hint
+        )
+        self._window.mark_unread_action.setToolTip(
+            "Mark the selected messages as unread." if available else offline_hint
+        )
+        trash_hint = "Move the selected messages to Gmail Trash."
+        if not available:
+            trash_hint = "Moving to Trash requires Gmail online."
+        elif not trash_available:
+            trash_hint = "Gmail did not identify a single Trash folder."
+        self._window.delete_action.setToolTip(trash_hint)
 
     def new_folder(self) -> None:
         if not self._folder_actions_available():
@@ -233,30 +274,55 @@ class InboxController(QObject):
         )
 
     def move_selected(self) -> None:
-        if not self._can_move():
-            return
-        source = self._mail_folder(self._folder_id)
-        selected = self._selected_ids()
+        selection = self._mutable_selection()
         destinations = self._move_destinations()
+        if selection is None or selection[0].role != "mail" or not destinations:
+            return
         folder_id = self._window.choose_move_destination(destinations, None)
         destination = next(
             (folder for folder in destinations if folder.id == folder_id), None
         )
         if (
-            source is None
-            or destination is None
-            or self._folder_id != source.id
-            or selected != self._selected_ids()
-            or not self._can_move()
+            destination is None
+            or selection != self._mutable_selection()
+            or destination not in self._move_destinations()
         ):
             return
+        source, messages = selection
         self._begin_operation("Moving messages in Gmail…")
         self._service.move_messages(
             self._account,
             source,
             destination,
-            tuple(self._messages[message_id] for message_id in selected),
+            messages,
             self.progress.emit,
+        ).add_done_callback(self.refresh_ready.emit)
+
+    def set_selected_read(self, is_read: bool) -> None:
+        selection = self._mutable_selection()
+        if selection is None:
+            return
+        source, messages = selection
+        if all(mail.is_read == is_read for mail in messages):
+            return
+        desired = "read" if is_read else "unread"
+        self._begin_operation(f"Marking messages as {desired} in Gmail…")
+        self._service.set_read(
+            self._account, source, messages, is_read
+        ).add_done_callback(self.refresh_ready.emit)
+
+    def trash_selected(self) -> None:
+        selection = self._mutable_selection()
+        if (
+            selection is None
+            or selection[0].role != "mail"
+            or not self._trash_available()
+        ):
+            return
+        source, messages = selection
+        self._begin_operation("Moving messages to Gmail Trash…")
+        self._service.trash_messages(
+            self._account, source, messages, self.progress.emit
         ).add_done_callback(self.refresh_ready.emit)
 
     def _show_progress(self, message: str) -> None:
@@ -297,12 +363,12 @@ class InboxController(QObject):
         self._update_connection_status()
         self._connect.setEnabled(True)
         self._window.refresh_action.setEnabled(bool(self._account))
-        self._update_folder_actions()
         if self._status_after_load:
             self._window.show_action_status(self._status_after_load)
             self._status_after_load = ""
         elif not self._account:
             self._window.show_action_status("Connect to Gmail to download your Inbox.")
+        self._update_folder_actions()
 
     def _render_folders(self) -> None:
         folders = (
@@ -343,7 +409,11 @@ class InboxController(QObject):
         if folder_id == "sent":
             return self._snapshot.sent
         messages = (
-            self._snapshot.messages
+            tuple(
+                message
+                for message in self._snapshot.messages
+                if message.id not in self._snapshot.trashed_inbox_ids
+            )
             if folder_id == self._inbox.id
             else self._snapshot.folder_messages.get(folder_id, ())
         )

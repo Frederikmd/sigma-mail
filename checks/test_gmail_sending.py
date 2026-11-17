@@ -115,6 +115,7 @@ class SendingTest(unittest.TestCase):
         inbox.__enter__ = Mock(return_value=inbox)
         inbox.__exit__ = Mock(return_value=False)
         inbox.scan.return_value = InboxScan(5, (1,))
+        inbox.list_folders.return_value = ()
         received = decode_message(
             "5:1", reply, datetime.now(timezone.utc), False, False
         )
@@ -124,7 +125,8 @@ class SendingTest(unittest.TestCase):
                 result = self.service.refresh(
                     Access("account-a@example.org", "fixture"), lambda _: None
                 ).result(timeout=5)
-                self.assertTrue(result.startswith("Inbox refreshed."), result)
+                self.assertTrue(result.online, result.message)
+                self.assertTrue(result.message.startswith("Inbox refreshed."), result)
         snapshot = self.service.snapshot().result(timeout=5)
         self.assertEqual([item.id for item in snapshot.messages], ["5:1"])
         self.assertEqual(snapshot.messages[0].sender, "account-b@example.org")

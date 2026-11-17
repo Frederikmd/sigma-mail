@@ -30,6 +30,13 @@ class MessageSummary:
     is_simulated_submission: bool = False
     provider_present: bool = True
     submission_locked: bool = False
+    gmail_message_id: str | None = None
+
+
+@dataclass(frozen=True)
+class GmailReadState:
+    gmail_message_id: str
+    is_read: bool
 
 
 @dataclass(frozen=True)

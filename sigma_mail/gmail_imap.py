@@ -15,7 +15,7 @@ from threading import Event
 from typing import Literal
 
 from .inbox_cache import CachedMessage
-from .models import Folder, MessageSummary
+from .models import Folder, GmailReadState, MessageSummary
 
 HOST = "imap.gmail.com"
 PORT = 993
@@ -156,7 +156,11 @@ class GmailInbox:
             if match is None:
                 raise RefreshError("Gmail returned an invalid folder list.")
             flags, wire_name = match.groups()
-            if SYSTEM_FOLDER_FLAGS.intersection(flags.lower().split()):
+            attributes = set(flags.lower().split())
+            is_trash = rb"\trash" in attributes
+            if rb"\noselect" in attributes or (
+                not is_trash and SYSTEM_FOLDER_FLAGS.intersection(attributes)
+            ):
                 continue
             if literal is not None:
                 wire_name = literal
@@ -165,6 +169,9 @@ class GmailInbox:
             name = wire_name.decode("ascii")
             if not name.isprintable():
                 raise RefreshError("Gmail returned an invalid folder name.")
+            if is_trash:
+                folders.append(Folder(LABEL_PREFIX + name, "Trash", role="trash"))
+                continue
             upper_name = name.upper()
             if upper_name == "INBOX" or upper_name.startswith(
                 ("[GMAIL]", "[GOOGLEMAIL]")
@@ -182,6 +189,7 @@ class GmailInbox:
             "inbox",
             "drafts",
             "sent",
+            "trash",
         ):
             raise MailboxRejected(
                 "Choose a name that is not reserved for a mail folder."
@@ -252,6 +260,54 @@ class GmailInbox:
             for uid, identity in identities.items()
         }
 
+    def set_read(
+        self, folder_id: str, uid_validity: int, uids: tuple[int, ...], is_read: bool
+    ) -> dict[int, GmailReadState]:
+        if self._select(folder_id, readonly=False) != uid_validity:
+            raise MailboxRejected("Gmail’s folder identifiers changed. Refresh first.")
+        uid_set = ",".join(map(str, uids))
+        before = self._read_states(uid_set)
+        if not set(uids).issubset(before):
+            raise MailboxRejected(
+                "Some selected messages left the folder. Refresh first."
+            )
+        changes = [str(uid) for uid in uids if before[uid].is_read != is_read]
+        if not changes:
+            return {uid: before[uid] for uid in uids}
+        operation = "+FLAGS.SILENT" if is_read else "-FLAGS.SILENT"
+        try:
+            self._session.uid("STORE", ",".join(changes), operation, r"(\Seen)")
+            if self._select(folder_id, readonly=True) != uid_validity:
+                raise RefreshError("Gmail’s folder identifiers changed.")
+            after = self._read_states(uid_set)
+        except (RefreshError, OSError, imaplib.IMAP4.error, ValueError):
+            raise MailboxOutcomeUnknown(
+                "Read status outcome unknown. Refresh the folder and check Gmail before trying again."
+            ) from None
+        return {
+            uid: after[uid]
+            for uid in uids
+            if uid in after
+            and after[uid].gmail_message_id == before[uid].gmail_message_id
+        }
+
+    def _read_states(self, uid_set: str) -> dict[int, GmailReadState]:
+        status, response = self._session.uid("FETCH", uid_set, "(UID FLAGS X-GM-MSGID)")
+        if status != "OK" or response is None:
+            raise RefreshError("Gmail did not return the selected read flags.")
+        states = {}
+        for entry in response:
+            if not isinstance(entry, bytes):
+                continue
+            uid = re.search(rb"\bUID (\d+)\b", entry)
+            flags = re.search(rb"\bFLAGS \(([^)]*)\)", entry)
+            identity = re.search(rb"\bX-GM-MSGID (\d+)\b", entry)
+            if uid and flags and identity:
+                states[int(uid[1])] = GmailReadState(
+                    identity[1].decode("ascii"), rb"\Seen" in flags[1].split()
+                )
+        return states
+
     def _message_ids(self, uid_set: str) -> dict[int, int]:
         status, response = self._session.uid("FETCH", uid_set, "(UID X-GM-MSGID)")
         if status != "OK" or response is None:
@@ -315,7 +371,8 @@ class GmailInbox:
     def _fetch(self, scan: InboxScan, uid: int) -> CachedMessage | None:
         # PEEK and EXAMINE keep Gmail's read flags and membership untouched.
         fields = (
-            f"(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{MAX_MESSAGE_BYTES}>)"
+            f"(UID FLAGS X-GM-MSGID INTERNALDATE RFC822.SIZE "
+            f"BODY.PEEK[]<0.{MAX_MESSAGE_BYTES}>)"
         )
         status, response = self._session.uid("FETCH", str(uid), fields)
         if status != "OK" or response is None:
@@ -334,6 +391,7 @@ class GmailInbox:
         size = re.search(rb"\bRFC822\.SIZE (\d+)\b", metadata)
         date = re.search(rb'\bINTERNALDATE "([^"]+)"', metadata)
         flags = re.search(rb"\bFLAGS \(([^)]*)\)", metadata)
+        identity = re.search(rb"\bX-GM-MSGID (\d+)\b", metadata)
         if (
             remote_uid is None
             or int(remote_uid[1]) != uid
@@ -355,11 +413,18 @@ class GmailInbox:
             received,
             rb"\Seen" in flags[1].split(),
             size_bytes > MAX_MESSAGE_BYTES,
+            gmail_message_id=identity[1].decode("ascii") if identity else None,
         )
 
 
 def decode_message(
-    message_id: str, raw: bytes, received: datetime, is_read: bool, oversized: bool
+    message_id: str,
+    raw: bytes,
+    received: datetime,
+    is_read: bool,
+    oversized: bool,
+    *,
+    gmail_message_id: str | None = None,
 ) -> CachedMessage:
     mail = BytesParser(policy=policy.default).parsebytes(raw, headersonly=oversized)
 
@@ -394,6 +459,7 @@ def decode_message(
         reply_to=", ".join(addresses("Reply-To")) or None,
         internet_message_id=next(iter(message_ids("Message-ID")), None),
         references=message_ids("References"),
+        gmail_message_id=gmail_message_id,
     )
     if oversized:
         return CachedMessage(summary, None, "Body exceeds the 2 MiB download limit.")

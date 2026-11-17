@@ -12,6 +12,7 @@ from .models import (
     Draft,
     DraftSaved,
     Folder,
+    GmailReadState,
     MessageSummary,
     MissingContent,
     Submission,
@@ -33,6 +34,7 @@ class InboxSnapshot:
     sent: tuple[MessageSummary, ...] = ()
     folders: tuple[Folder, ...] = ()
     folder_messages: dict[str, tuple[MessageSummary, ...]] = field(default_factory=dict)
+    trashed_inbox_ids: frozenset[str] = frozenset()
 
 
 class DraftConflict(Exception):
@@ -62,10 +64,16 @@ class InboxCache:
                     present INTEGER NOT NULL,
                     PRIMARY KEY (uid_validity, uid)
                 );
+                CREATE TABLE IF NOT EXISTS inbox_trash_moves (
+                    uid_validity INTEGER NOT NULL,
+                    uid INTEGER NOT NULL,
+                    PRIMARY KEY (uid_validity, uid)
+                );
                 CREATE TABLE IF NOT EXISTS gmail_folders (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
-                    present INTEGER NOT NULL
+                    present INTEGER NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'mail'
                 );
                 CREATE TABLE IF NOT EXISTS folder_messages (
                     folder_id TEXT NOT NULL,
@@ -102,6 +110,13 @@ class InboxCache:
                     uid INTEGER PRIMARY KEY
                 );
                 """)
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                columns = self._db.execute("PRAGMA table_info(gmail_folders)")
+                if "role" not in {column[1] for column in columns}:
+                    self._db.execute(
+                        "ALTER TABLE gmail_folders ADD COLUMN role TEXT NOT NULL DEFAULT 'mail'"
+                    )
         except sqlite3.Error:
             self._db.close()
             raise
@@ -123,11 +138,49 @@ class InboxCache:
             self._db.execute("UPDATE gmail_folders SET present = 0")
             self._db.executemany(
                 """
-                INSERT INTO gmail_folders (id, name, present) VALUES (?, ?, 1)
-                ON CONFLICT (id) DO UPDATE SET name = excluded.name, present = 1
+                INSERT INTO gmail_folders (id, name, present, role) VALUES (?, ?, 1, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = excluded.name, present = 1, role = excluded.role
                 """,
-                [(folder.id, folder.name) for folder in folders],
+                [(folder.id, folder.name, folder.role) for folder in folders],
             )
+
+    def save_read_states(
+        self, folder_id: str, uid_validity: int, states: dict[int, GmailReadState]
+    ) -> None:
+        table, _, _, scope = self._mailbox_scope(folder_id)
+        folder_filter = " AND folder_id = ?" if scope else ""
+        with self._db:
+            self._db.executemany(
+                f"""
+                UPDATE {table}
+                SET headers = json_set(headers, '$.is_read', json(?), '$.gmail_message_id', ?)
+                WHERE uid_validity = ? AND uid = ?{folder_filter}
+                """,
+                [
+                    (
+                        json.dumps(state.is_read),
+                        state.gmail_message_id,
+                        uid_validity,
+                        uid,
+                        *scope,
+                    )
+                    for uid, state in states.items()
+                ],
+            )
+            # A Gmail message can be cached under multiple labels with different UIDs.
+            for cached_table in ("inbox", "folder_messages"):
+                self._db.executemany(
+                    f"""
+                    UPDATE {cached_table}
+                    SET headers = json_set(headers, '$.is_read', json(?))
+                    WHERE json_extract(headers, '$.gmail_message_id') = ?
+                    """,
+                    [
+                        (json.dumps(state.is_read), state.gmail_message_id)
+                        for state in states.values()
+                    ],
+                )
 
     def commit_batch(
         self,
@@ -174,6 +227,24 @@ class InboxCache:
                 )
                 """,
                 (*scope, uid_validity),
+            )
+            if folder_id == "inbox":
+                # A complete scan can find a message that Gmail restored to Inbox.
+                self._db.execute(
+                    """
+                    DELETE FROM inbox_trash_moves
+                    WHERE uid_validity = ? AND uid IN (SELECT uid FROM scan_uids)
+                    """,
+                    (uid_validity,),
+                )
+
+    def record_inbox_trash_moves(
+        self, uid_validity: int, uids: tuple[int, ...]
+    ) -> None:
+        with self._db:
+            self._db.executemany(
+                "INSERT OR IGNORE INTO inbox_trash_moves VALUES (?, ?)",
+                [(uid_validity, uid) for uid in uids],
             )
 
     @staticmethod
@@ -223,9 +294,9 @@ class InboxCache:
             else:
                 drafts.append(summary)
         folders = tuple(
-            Folder(folder_id, name, provider_present=bool(present))
-            for folder_id, name, present in self._db.execute(
-                "SELECT id, name, present FROM gmail_folders ORDER BY name COLLATE NOCASE"
+            Folder(folder_id, name, role=role, provider_present=bool(present))
+            for folder_id, name, present, role in self._db.execute(
+                "SELECT id, name, present, role FROM gmail_folders ORDER BY name COLLATE NOCASE"
             )
         )
         by_folder: dict[str, list[MessageSummary]] = {
@@ -236,6 +307,29 @@ class InboxCache:
             FROM folder_messages AS m JOIN gmail_folders AS f ON f.id = m.folder_id
             """):
             by_folder[folder_id].append(self._summary(headers, present))
+        confirmed_moves = {
+            f"{epoch}:{uid}"
+            for epoch, uid in self._db.execute(
+                "SELECT uid_validity, uid FROM inbox_trash_moves"
+            )
+        }
+        # Recognise moves cached before explicit move records were stored.
+        gmail_ids_in_trash = {
+            mail.gmail_message_id
+            for folder in folders
+            if folder.role == "trash" and folder.provider_present
+            for mail in by_folder[folder.id]
+            if mail.provider_present and mail.gmail_message_id is not None
+        }
+        trashed_inbox_ids = frozenset(
+            mail.id
+            for mail in messages
+            if not mail.provider_present
+            and (
+                mail.id in confirmed_moves
+                or mail.gmail_message_id in gmail_ids_in_trash
+            )
+        )
         return InboxSnapshot(
             self.account,
             tuple(messages),
@@ -248,6 +342,7 @@ class InboxCache:
                 )
                 for folder_id, rows in by_folder.items()
             },
+            trashed_inbox_ids,
         )
 
     def save_draft(self, draft: Draft) -> DraftSaved:

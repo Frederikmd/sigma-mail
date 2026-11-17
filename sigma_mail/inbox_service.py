@@ -307,7 +307,7 @@ class InboxService:
         self,
         account: str,
         source: Folder,
-        destination: Folder,
+        destination: Folder | None,
         messages: tuple[MessageSummary, ...],
         progress: Callable[[str], None],
     ) -> Future[MailboxResult]:
@@ -321,48 +321,143 @@ class InboxService:
             progress,
         )
 
+    def trash_messages(
+        self,
+        account: str,
+        source: Folder,
+        messages: tuple[MessageSummary, ...],
+        progress: Callable[[str], None],
+    ) -> Future[MailboxResult]:
+        return self.move_messages(account, source, None, messages, progress)
+
+    @staticmethod
+    def _selected_uids(
+        source: Folder, messages: tuple[MessageSummary, ...]
+    ) -> tuple[int, dict[int, str]]:
+        subjects = {}
+        epochs = set()
+        for message in messages:
+            parts = message.id.rsplit(":", 2)
+            folder_id = parts[0] if len(parts) == 3 else "inbox"
+            if folder_id != source.id:
+                raise RefreshError("The selection changed. Select the messages again.")
+            epoch, uid = map(int, parts[-2:])
+            if uid <= 0:
+                raise RefreshError("The selection has an invalid message identifier.")
+            epochs.add(epoch)
+            subjects[uid] = message.subject or "(No subject)"
+        if len(epochs) != 1:
+            raise RefreshError("The selection is out of date. Refresh first.")
+        return epochs.pop(), subjects
+
+    def set_read(
+        self,
+        account: str,
+        source: Folder,
+        messages: tuple[MessageSummary, ...],
+        is_read: bool,
+    ) -> Future[MailboxResult]:
+        return self._network.submit(
+            self._set_read, Access(account), source, messages, is_read
+        )
+
+    def _set_read(
+        self,
+        access: Access,
+        source: Folder,
+        messages: tuple[MessageSummary, ...],
+        is_read: bool,
+    ) -> MailboxResult:
+        desired = "read" if is_read else "unread"
+        try:
+            epoch, subjects = self._selected_uids(source, messages)
+            password = self._profile_password(access)
+            with self._connect() as inbox:
+                self._authenticate(inbox, access.account, password)
+                observed = inbox.set_read(source.id, epoch, tuple(subjects), is_read)
+        except MAILBOX_ERRORS as error:
+            return self._mailbox_error(error, action=f"Mark as {desired}")
+
+        confirmed = sum(state.is_read == is_read for state in observed.values())
+        total = len(subjects)
+        if confirmed == total:
+            noun = "message" if total == 1 else "messages"
+            result = f"Gmail confirms {total} {noun} marked as {desired}."
+        else:
+            details = []
+            for uid, subject in subjects.items():
+                state = observed.get(uid)
+                status = "unknown"
+                if state is not None:
+                    status = "read" if state.is_read else "unread"
+                details.append(f"“{subject}” (UID {uid}): {status}.")
+            result = (
+                f"Gmail confirms {confirmed} of {total} messages marked as {desired}. "
+                "Refresh the folder and check Gmail before trying again.\n"
+                + "\n".join(details)
+            )
+        try:
+            self._storage.submit(
+                lambda: self._cache().save_read_states(source.id, epoch, observed)
+            ).result()
+        except (OSError, sqlite3.Error):
+            return MailboxResult(
+                f"{result} The local cache could not update. Refresh the folder.",
+                online=False,
+            )
+        return MailboxResult(result, online=len(observed) == total)
+
     def _move_messages(
         self,
         access: Access,
         source: Folder,
-        destination: Folder,
+        destination: Folder | None,
         messages: tuple[MessageSummary, ...],
         progress: Callable[[str], None],
     ) -> MailboxResult:
         result = ""
+        action = "Move to Trash" if destination is None else "Move"
         try:
-            subjects = {}
-            epochs = set()
-            for message in messages:
-                parts = message.id.rsplit(":", 2)
-                folder_id = parts[0] if len(parts) == 3 else "inbox"
-                if folder_id != source.id:
-                    raise RefreshError(
-                        "The selection changed. Select the messages again."
-                    )
-                epoch, uid = map(int, parts[-2:])
-                epochs.add(epoch)
-                subjects[uid] = message.subject or "(No subject)"
-            if len(epochs) != 1:
-                raise RefreshError("The selection is out of date. Refresh first.")
+            epoch, subjects = self._selected_uids(source, messages)
             password = self._profile_password(access)
             with self._connect() as inbox:
                 self._authenticate(inbox, access.account, password)
-                observed = inbox.move(
-                    source.id, destination.id, epochs.pop(), tuple(subjects)
-                )
+                if destination is None:
+                    folders = inbox.list_folders()
+                    self._storage.submit(
+                        lambda: self._cache().save_folders(folders)
+                    ).result()
+                    trash_folders = [
+                        folder for folder in folders if folder.role == "trash"
+                    ]
+                    if len(trash_folders) != 1:
+                        raise MailboxRejected(
+                            "Gmail did not identify a single Trash folder."
+                        )
+                    destination = trash_folders[0]
+                observed = inbox.move(source.id, destination.id, epoch, tuple(subjects))
                 result = self._describe_move(observed, subjects, destination.name)
                 if all(state == "still in source" for state in observed.values()):
                     return MailboxResult(result, online=True)
                 for folder in (source, destination):
                     self._download(inbox, access.account, folder, progress)
+                if source.id == "inbox" and destination.role == "trash":
+                    moved_uids = tuple(
+                        uid for uid, state in observed.items() if state == "moved"
+                    )
+                    if moved_uids:
+                        self._storage.submit(
+                            lambda: self._cache().record_inbox_trash_moves(
+                                epoch, moved_uids
+                            )
+                        ).result()
         except MAILBOX_ERRORS as error:
             if result:
                 return MailboxResult(
                     f"{result} The local cache did not finish updating. Refresh both folders.",
                     online=False,
                 )
-            return self._mailbox_error(error, action="Move")
+            return self._mailbox_error(error, action=action)
         return MailboxResult(
             result, online=all(state == "moved" for state in observed.values())
         )
