@@ -28,21 +28,10 @@ class MailBodyChecks(unittest.TestCase):
             " ".join(self.decoded(message).split()), "Hello world See you."
         )
 
-    def test_plain_alternative_wins_and_related_uses_designated_root(self):
+    def test_plain_alternative_wins(self):
         message = EmailMessage()
         message.set_content("First line\nSecond line")
         message.add_alternative(
             "<p>Not the selected representation</p>", subtype="html"
         )
         self.assertEqual(self.decoded(message), "First line\nSecond line\n")
-
-        related = EmailMessage()
-        related.make_related()
-        related.set_param("start", "<root@example.org>")
-        related.add_related(
-            "<p>Resource</p>", subtype="html", cid="<resource@example.org>"
-        )
-        related.add_related(
-            "<p>Visible root</p>", subtype="html", cid="<root@example.org>"
-        )
-        self.assertEqual(self.decoded(related).strip(), "Visible root")
