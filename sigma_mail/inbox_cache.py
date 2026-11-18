@@ -39,6 +39,7 @@ class InboxSnapshot:
     folder_messages: dict[str, tuple[MessageSummary, ...]] = field(default_factory=dict)
     trashed_inbox_ids: frozenset[str] = frozenset()
     spam_ids: frozenset[str] = frozenset()
+    classified_ids: frozenset[str] = frozenset()
 
     def incoming_messages(self, *, online: bool) -> tuple[MessageSummary, ...]:
         # Keep the current remote copy's ID so mailbox actions use its real UID.
@@ -175,6 +176,14 @@ class InboxCache:
                     self._db.execute(
                         "ALTER TABLE gmail_folders ADD COLUMN role TEXT NOT NULL DEFAULT 'mail'"
                     )
+                columns = {
+                    row[1] for row in self._db.execute("PRAGMA table_info(submissions)")
+                }
+                for column in ("message_id", "provider_message_id"):
+                    if column not in columns:
+                        self._db.execute(
+                            f"ALTER TABLE submissions ADD COLUMN {column} TEXT"
+                        )
         except sqlite3.Error:
             self._db.close()
             raise
@@ -318,7 +327,7 @@ class InboxCache:
         messages.sort(key=lambda message: (message.date, message.id), reverse=True)
         draft_rows = self._db.execute("""
             SELECT d.id, d.sender, d.recipient_to, d.cc, d.bcc, d.subject,
-                   COALESCE(s.updated_at, d.updated_at), s.state
+                   COALESCE(s.updated_at, d.updated_at), s.state, s.provider_message_id
             FROM drafts AS d
             LEFT JOIN submissions AS s ON s.draft_id = d.id AND s.state != 'failed'
             ORDER BY COALESCE(s.updated_at, d.updated_at) DESC, d.id
@@ -334,12 +343,13 @@ class InboxCache:
             subject,
             updated_at,
             state,
+            provider_message_id,
         ) in draft_rows:
             summary = self._draft_summary(
                 draft_id, sender, recipient, cc, bcc, subject, updated_at, state
             )
             if state == "accepted":
-                sent.append(summary)
+                sent.append(replace(summary, gmail_message_id=provider_message_id))
             else:
                 drafts.append(summary)
         folders = tuple(
@@ -379,19 +389,13 @@ class InboxCache:
                 or mail.gmail_message_id in gmail_ids_in_trash
             )
         )
-        spam_keys = {
-            row[0]
-            for row in self._db.execute(
-                "SELECT identity FROM spam_labels WHERE spam = 1"
-            )
-        }
+        labels = dict(self._db.execute("SELECT identity, spam FROM spam_labels"))
+        copies = (*messages, *(mail for rows in by_folder.values() for mail in rows))
         spam_ids = frozenset(
-            mail.id
-            for mail in (
-                *messages,
-                *(mail for rows in by_folder.values() for mail in rows),
-            )
-            if (mail.gmail_message_id or mail.id) in spam_keys
+            mail.id for mail in copies if labels.get(mail.gmail_message_id or mail.id)
+        )
+        classified_ids = frozenset(
+            mail.id for mail in copies if (mail.gmail_message_id or mail.id) in labels
         )
         return InboxSnapshot(
             self.account,
@@ -407,6 +411,7 @@ class InboxCache:
             },
             trashed_inbox_ids,
             spam_ids,
+            classified_ids,
         )
 
     def whitelist(self) -> tuple[str, ...]:
@@ -530,13 +535,17 @@ class InboxCache:
         )
         sent = self._db.execute("""
             SELECT d.id, d.sender, d.recipient_to, d.cc, d.bcc, d.subject,
-                   s.updated_at, s.state, d.body
+                   s.updated_at, s.state, s.provider_message_id, d.body
             FROM drafts AS d JOIN submissions AS s ON s.draft_id = d.id
             WHERE s.state = 'accepted'
             """)
         return downloaded + tuple(
-            CachedMessage(self._draft_summary(*headers), body, local_sent=True)
-            for *headers, body in sent
+            CachedMessage(
+                replace(self._draft_summary(*headers), gmail_message_id=provider_id),
+                body,
+                local_sent=True,
+            )
+            for *headers, provider_id, body in sent
         )
 
     def list_templates(self) -> tuple[MailTemplate, ...]:
@@ -606,7 +615,7 @@ class InboxCache:
                 )
             self._write_draft(draft)
 
-    def begin_submission(self, attempt_id: str, draft: Draft) -> None:
+    def begin_submission(self, attempt_id: str, draft: Draft, message_id: str) -> None:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             self._require_unlocked(draft.id)
@@ -615,8 +624,34 @@ class InboxCache:
                     "Draft changed before submission. Reopen it and review."
                 )
             self._db.execute(
-                "INSERT INTO submissions VALUES (?, ?, 'pending', ?)",
-                (attempt_id, draft.id, datetime.now(timezone.utc).isoformat()),
+                """
+                INSERT INTO submissions (id, draft_id, state, updated_at, message_id)
+                VALUES (?, ?, 'pending', ?, ?)
+                """,
+                (
+                    attempt_id,
+                    draft.id,
+                    datetime.now(timezone.utc).isoformat(),
+                    message_id,
+                ),
+            )
+
+    def unreconciled_sent(self) -> tuple[tuple[str, str], ...]:
+        return tuple(self._db.execute("""
+            SELECT id, message_id FROM submissions
+            WHERE state = 'accepted' AND message_id IS NOT NULL
+                AND provider_message_id IS NULL
+            ORDER BY updated_at
+            """))
+
+    def confirm_sent(self, attempt_id: str, provider_message_id: str) -> None:
+        with self._db:
+            self._db.execute(
+                """
+                UPDATE submissions SET provider_message_id = ?
+                WHERE id = ? AND state = 'accepted' AND provider_message_id IS NULL
+                """,
+                (provider_message_id, attempt_id),
             )
 
     def record_submission(self, attempt_id: str, result: Submission) -> None:

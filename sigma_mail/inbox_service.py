@@ -6,6 +6,7 @@ import ssl
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from email.utils import make_msgid
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -228,7 +229,10 @@ class InboxService:
                 lambda: self._cache().save_for_send(draft, previous)
             ).result()
             saved = draft
-            addresses, data = prepare_message(account, draft, recipients)
+            message_id = make_msgid(domain=account.rsplit("@", 1)[-1])
+            addresses, data = prepare_message(
+                account, draft, recipients, message_id=message_id
+            )
             try:
                 password = self._password_for(Access(account))
             except RefreshError as error:
@@ -240,7 +244,9 @@ class InboxService:
                 )
             with gmail_session(account, password) as session:
                 self._storage.submit(
-                    lambda: self._cache().begin_submission(attempt_id, draft)
+                    lambda: self._cache().begin_submission(
+                        attempt_id, draft, message_id
+                    )
                 ).result()
                 try:
                     outcome = submit(session, account, addresses, data)
@@ -272,11 +278,62 @@ class InboxService:
                 saved_draft=saved,
                 blocked=True,
             )
+        sent_status = ""
+        if outcome.state == "accepted":
+            self._network.submit(
+                self._reconcile_after_send, account, password, attempt_id, message_id
+            ).result()
+            sent_status = self._storage.submit(self._sent_status, attempt_id).result()
         return SendResult(
             submission=outcome,
+            sent_status=sent_status,
             saved_draft=saved,
             blocked=outcome.state != "failed",
         )
+
+    def _reconcile_after_send(
+        self, account: str, password: str, attempt_id: str, message_id: str
+    ) -> None:
+        try:
+            with self._connect() as inbox:
+                inbox.authenticate(account, password)
+                self._reconcile_sent(
+                    inbox, inbox.list_folders(), ((attempt_id, message_id),)
+                )
+        except MAILBOX_ERRORS:
+            # SMTP acceptance has already been saved. Refresh can retry readback.
+            return
+
+    def _sent_status(self, attempt_id: str) -> str:
+        try:
+            pending = self._cache().unreconciled_sent()
+        except (OSError, sqlite3.Error):
+            return "Gmail Sent could not be confirmed locally. Refresh Inbox to check again."
+        if any(pending_id == attempt_id for pending_id, _ in pending):
+            return "Gmail Sent not yet confirmed. Refresh Inbox to check again."
+        return "Confirmed in Gmail Sent."
+
+    def _reconcile_sent(
+        self,
+        inbox: GmailInbox,
+        folders: tuple[Folder, ...],
+        attempts: tuple[tuple[str, str], ...],
+    ) -> int:
+        sent = [folder for folder in folders if folder.role == "sent"]
+        if len(sent) != 1:
+            return 0
+        confirmed = 0
+        for attempt_id, message_id in attempts:
+            provider_id = inbox.find_sent(sent[0].id, message_id)
+            if provider_id is not None:
+                self._storage.submit(
+                    self._confirm_sent, attempt_id, provider_id
+                ).result()
+                confirmed += 1
+        return confirmed
+
+    def _confirm_sent(self, attempt_id: str, provider_id: str) -> None:
+        self._cache().confirm_sent(attempt_id, provider_id)
 
     def read_body(self, message_id: str) -> Future[ContentResult]:
         def read() -> ContentResult:
@@ -384,6 +441,7 @@ class InboxService:
                         refresh_status += (
                             " Gmail did not identify a single Spam mailbox."
                         )
+                    refresh_status += self._refresh_sent(inbox, folders)
                 credential_warning = ""
                 if access.remember and access.password:
                     try:
@@ -404,6 +462,19 @@ class InboxService:
             )
         except MAILBOX_ERRORS as error:
             return self._mailbox_error(error)
+
+    def _refresh_sent(self, inbox: GmailInbox, folders: tuple[Folder, ...]) -> str:
+        try:
+            attempts = self._storage.submit(
+                lambda: self._cache().unreconciled_sent()
+            ).result()
+            if not attempts:
+                return ""
+            confirmed = self._reconcile_sent(inbox, folders, attempts)
+        except MAILBOX_ERRORS:
+            return " Gmail Sent check failed; accepted submissions are unchanged."
+        pending = len(attempts) - confirmed
+        return f" Gmail Sent: {confirmed} confirmed, {pending} awaiting confirmation."
 
     def create_folder(self, account: str, name: str) -> Future[MailboxResult]:
         return self._network.submit(self._create_folder, Access(account), name)

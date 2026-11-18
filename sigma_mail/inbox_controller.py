@@ -463,7 +463,7 @@ class InboxController(QObject):
             Folder("drafts", "Drafts", role="drafts"),
             Folder("sent", "Sent (local)", role="sent"),
             Folder("spam", "Spam (local)"),
-            *(folder for folder in self._snapshot.folders if folder.role != "junk"),
+            *(folder for folder in self._snapshot.folders if folder.role != "sent"),
         )
         counts = {}
         for folder in folders:
@@ -493,18 +493,30 @@ class InboxController(QObject):
             self._start_refresh(Access(self._account), folder.id)
 
     def _folder_messages(self, folder_id: str) -> tuple[MessageSummary, ...]:
-        if folder_id in ("inbox", "spam"):
+        folder = self._mail_folder(folder_id)
+        if folder_id in ("inbox", "spam") or (folder and folder.role == "junk"):
+            incoming = self._snapshot.incoming_messages(online=self._online)
+            classified = self._snapshot.classified_ids
+            spam = self._snapshot.spam_ids
+            if folder_id == "spam":
+                return tuple(mail for mail in incoming if mail.id in spam)
+            if folder_id == "inbox":
+                return tuple(
+                    mail
+                    for mail in incoming
+                    if mail.id not in spam
+                    and (mail.id in classified or remote_folder_id(mail.id) == "inbox")
+                )
             return tuple(
                 mail
-                for mail in self._snapshot.incoming_messages(online=self._online)
-                if (mail.id in self._snapshot.spam_ids) == (folder_id == "spam")
+                for mail in incoming
+                if mail.id not in classified and remote_folder_id(mail.id) == folder_id
             )
         if folder_id == "drafts":
             return self._snapshot.drafts
         if folder_id == "sent":
             return self._snapshot.sent
         messages = self._snapshot.folder_messages.get(folder_id, ())
-        folder = self._mail_folder(folder_id)
         if self._online and folder is not None and folder.provider_present:
             return tuple(message for message in messages if message.provider_present)
         return messages
@@ -521,7 +533,9 @@ class InboxController(QObject):
             if self._search_view is None:
                 self._window.show_messages(messages, folder_selected=True)
             else:
-                self._window.show_search_results(messages, query)
+                self._window.show_search_results(
+                    messages, query, missing_bodies=result.missing_bodies
+                )
         self._window.restore_message_selection(selected)
         self._select_message()
 
@@ -591,8 +605,6 @@ class InboxController(QObject):
         status = (
             f"{len(result.messages)} matches." if result.messages else "No matches."
         )
-        if result.missing_bodies:
-            status += f" Cached messages without a body: {result.missing_bodies}."
         self._window.show_search_status(status)
 
     def cancel_search(self) -> None:

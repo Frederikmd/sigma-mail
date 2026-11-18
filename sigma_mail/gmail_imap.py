@@ -15,6 +15,7 @@ from threading import Event
 from typing import Literal
 
 from .inbox_cache import CachedMessage
+from .mail_body import extract_body
 from .models import Folder, GmailReadState, MessageSummary
 
 HOST = "imap.gmail.com"
@@ -159,8 +160,9 @@ class GmailInbox:
             attributes = set(flags.lower().split())
             is_trash = rb"\trash" in attributes
             is_junk = rb"\junk" in attributes
+            is_sent = rb"\sent" in attributes
             if rb"\noselect" in attributes or (
-                not (is_trash or is_junk)
+                not (is_trash or is_junk or is_sent)
                 and SYSTEM_FOLDER_FLAGS.intersection(attributes)
             ):
                 continue
@@ -175,7 +177,14 @@ class GmailInbox:
                 folders.append(Folder(LABEL_PREFIX + name, "Trash", role="trash"))
                 continue
             if is_junk:
-                folders.append(Folder(LABEL_PREFIX + name, "Gmail Spam", role="junk"))
+                folders.append(
+                    Folder(
+                        LABEL_PREFIX + name, "Gmail Spam (unclassified)", role="junk"
+                    )
+                )
+                continue
+            if is_sent:
+                folders.append(Folder(LABEL_PREFIX + name, "Gmail Sent", role="sent"))
                 continue
             upper_name = name.upper()
             if upper_name == "INBOX" or upper_name.startswith(
@@ -360,6 +369,18 @@ class GmailInbox:
         uid_validity = self._select(folder_id, readonly=True)
         return InboxScan(uid_validity, self._search("ALL"), folder_id)
 
+    def find_sent(self, folder_id: str, message_id: str) -> str | None:
+        epoch = self._select(folder_id, readonly=True)
+        uids = self._search("HEADER", "Message-ID", _quoted(message_id))
+        scan = InboxScan(epoch, uids, folder_id)
+        matches = []
+        # IMAP HEADER search is a substring match. Verify the complete header.
+        for uid in uids:
+            message = self._fetch(scan, uid)
+            if message and message.summary.internet_message_id == message_id:
+                matches.append(message.summary.gmail_message_id)
+        return matches[0] if len(matches) == 1 else None
+
     def batches(
         self, scan: InboxScan, cancelled: Event
     ) -> Iterator[list[tuple[int, CachedMessage]]]:
@@ -468,11 +489,10 @@ def decode_message(
     )
     if oversized:
         return CachedMessage(summary, None, "Body exceeds the 2 MiB download limit.")
-    body = mail.get_body(preferencelist=("plain",))
-    if body is None:
-        return CachedMessage(summary, None, "No supported plain-text body was found.")
     try:
-        text = body.get_content(errors="replace")
-    except (LookupError, ValueError):
-        return CachedMessage(summary, None, "Could not decode the plain-text body.")
+        text = extract_body(mail)
+    except (LookupError, ValueError, RecursionError):
+        return CachedMessage(summary, None, "Could not decode the message body.")
+    if text is None:
+        return CachedMessage(summary, None, "No supported text body was found.")
     return CachedMessage(summary, text)

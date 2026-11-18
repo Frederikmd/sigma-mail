@@ -41,13 +41,15 @@ def search_cache(path: Path, query: str, advanced: bool) -> SearchOutcome:
         return SearchOutcome(error="Could not read the local mail cache.")
 
     found: dict[str, MessageSummary] = {}
-    missing = set()
+    identities = set()
+    with_body = set()
     local_sent = set()
     for record in records:
         message = record.summary
         identity = message.gmail_message_id or message.id
-        if record.body is None:
-            missing.add(identity)
+        identities.add(identity)
+        if record.body is not None:
+            with_body.add(identity)
         fields = {
             "sender": _address_fields((message.sender,)),
             "recipient": _address_fields(
@@ -66,7 +68,9 @@ def search_cache(path: Path, query: str, advanced: bool) -> SearchOutcome:
     messages = tuple(
         sorted(found.values(), key=lambda mail: (mail.date, mail.id), reverse=True)
     )
-    return SearchOutcome(messages, len(missing), local_sent_ids=frozenset(local_sent))
+    return SearchOutcome(
+        messages, len(identities - with_body), local_sent_ids=frozenset(local_sent)
+    )
 
 
 def run_search(path: Path, query: str, advanced: bool, response: Connection) -> None:
