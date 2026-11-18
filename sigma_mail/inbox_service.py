@@ -44,6 +44,8 @@ from .models import (
     SendResult,
 )
 from .models import StorageFailure, Submission
+from .search_service import SearchService
+from .search_worker import SearchOutcome
 from .validation import has_header_controls, recipient_keys, validate_submission
 
 MAILBOX_ERRORS = (
@@ -74,6 +76,7 @@ class InboxService:
         self._network = ThreadPoolExecutor(max_workers=1, thread_name_prefix="imap")
         self._smtp = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smtp")
         self._storage = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
+        self._search = SearchService(path)
         self._repository: InboxCache | None = None
         self._session_access = Access("")
         self._cancelled = Event()
@@ -85,6 +88,12 @@ class InboxService:
 
     def snapshot(self) -> Future[InboxSnapshot]:
         return self._storage.submit(lambda: self._cache().snapshot())
+
+    def search(self, query: str, advanced: bool) -> Future[SearchOutcome]:
+        return self._search.start(query, advanced)
+
+    def cancel_search(self) -> None:
+        self._search.cancel()
 
     def list_templates(self) -> Future[tuple[MailTemplate, ...] | StorageFailure]:
         def read() -> tuple[MailTemplate, ...] | StorageFailure:
@@ -557,6 +566,7 @@ class InboxService:
 
     def close(self) -> None:
         self.cancel()
+        self._search.close()
         self._smtp.shutdown(wait=True)
         self._network.shutdown(wait=True)
         self._storage.submit(self._close_cache).result()

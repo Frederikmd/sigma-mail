@@ -25,6 +25,7 @@ class CachedMessage:
     summary: MessageSummary
     body: str | None
     missing_reason: str = ""
+    local_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,12 @@ class TemplateConflict(Exception):
 
 
 class InboxCache:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        if read_only:
+            self._db = sqlite3.connect(
+                path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1
+            )
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, timeout=3)
         try:
@@ -290,17 +296,8 @@ class InboxCache:
             updated_at,
             state,
         ) in draft_rows:
-            summary = MessageSummary(
-                id=draft_id,
-                sender=sender,
-                recipients=(recipient,) if recipient else (),
-                cc=(cc,) if cc else (),
-                bcc=(bcc,) if bcc else (),
-                subject=subject,
-                date=datetime.fromisoformat(updated_at),
-                is_read=True,
-                is_draft=state != "accepted",
-                submission_locked=state in ("pending", "uncertain"),
+            summary = self._draft_summary(
+                draft_id, sender, recipient, cc, bcc, subject, updated_at, state
             )
             if state == "accepted":
                 sent.append(summary)
@@ -356,6 +353,52 @@ class InboxCache:
                 for folder_id, rows in by_folder.items()
             },
             trashed_inbox_ids,
+        )
+
+    @staticmethod
+    def _draft_summary(
+        draft_id: str,
+        sender: str,
+        recipient: str,
+        cc: str,
+        bcc: str,
+        subject: str,
+        updated_at: str,
+        state: str | None,
+    ) -> MessageSummary:
+        return MessageSummary(
+            id=draft_id,
+            sender=sender,
+            recipients=(recipient,) if recipient else (),
+            cc=(cc,) if cc else (),
+            bcc=(bcc,) if bcc else (),
+            subject=subject,
+            date=datetime.fromisoformat(updated_at),
+            is_read=True,
+            is_draft=state != "accepted",
+            submission_locked=state in ("pending", "uncertain"),
+        )
+
+    def search_records(self) -> tuple[CachedMessage, ...]:
+        rows = self._db.execute("""
+            SELECT headers, present, body FROM inbox
+            UNION ALL
+            SELECT m.headers, m.present AND f.present, m.body
+            FROM folder_messages AS m JOIN gmail_folders AS f ON f.id = m.folder_id
+            """)
+        downloaded = tuple(
+            CachedMessage(self._summary(headers, present), body)
+            for headers, present, body in rows
+        )
+        sent = self._db.execute("""
+            SELECT d.id, d.sender, d.recipient_to, d.cc, d.bcc, d.subject,
+                   s.updated_at, s.state, d.body
+            FROM drafts AS d JOIN submissions AS s ON s.draft_id = d.id
+            WHERE s.state = 'accepted'
+            """)
+        return downloaded + tuple(
+            CachedMessage(self._draft_summary(*headers), body, local_sent=True)
+            for *headers, body in sent
         )
 
     def list_templates(self) -> tuple[MailTemplate, ...]:
