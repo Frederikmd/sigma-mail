@@ -13,6 +13,7 @@ from .models import (
     DraftSaved,
     Folder,
     GmailReadState,
+    MailTemplate,
     MessageSummary,
     MissingContent,
     Submission,
@@ -43,6 +44,10 @@ class DraftConflict(Exception):
 
 class SubmissionBlocked(DraftConflict):
     """The draft already has a submission that cannot be retried."""
+
+
+class TemplateConflict(Exception):
+    """The requested name is taken or the selected template no longer exists."""
 
 
 class InboxCache:
@@ -95,6 +100,14 @@ class InboxCache:
                     body TEXT NOT NULL,
                     references_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    name_key TEXT NOT NULL UNIQUE,
+                    subject TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    recipients_json TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS submissions (
                     id TEXT PRIMARY KEY,
@@ -344,6 +357,56 @@ class InboxCache:
             },
             trashed_inbox_ids,
         )
+
+    def list_templates(self) -> tuple[MailTemplate, ...]:
+        rows = self._db.execute("""
+            SELECT id, name, subject, body, recipients_json FROM templates ORDER BY name_key
+            """)
+        return tuple(
+            MailTemplate(
+                template_id, name, subject, body, tuple(json.loads(recipients))
+            )
+            for template_id, name, subject, body, recipients in rows
+        )
+
+    def save_template(self, template: MailTemplate, *, create: bool) -> None:
+        fields = (
+            template.name,
+            template.name.casefold(),
+            template.subject,
+            template.body,
+            json.dumps(template.recipients),
+            template.id,
+        )
+        try:
+            with self._db:
+                if create:
+                    self._db.execute(
+                        """
+                        INSERT INTO templates (name, name_key, subject, body, recipients_json, id)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        fields,
+                    )
+                else:
+                    updated = self._db.execute(
+                        """
+                        UPDATE templates
+                        SET name = ?, name_key = ?, subject = ?, body = ?, recipients_json = ?
+                        WHERE id = ?
+                        """,
+                        fields,
+                    )
+                    if updated.rowcount != 1:
+                        raise TemplateConflict("This template no longer exists.")
+        except sqlite3.IntegrityError:
+            raise TemplateConflict(
+                "A template with this name already exists."
+            ) from None
+
+    def delete_template(self, template_id: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM templates WHERE id = ?", (template_id,))
 
     def save_draft(self, draft: Draft) -> DraftSaved:
         with self._db:

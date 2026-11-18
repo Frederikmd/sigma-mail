@@ -194,7 +194,11 @@ class MailboxWindow(QMainWindow):
         self.refresh_action.setToolTip(
             "Real refresh is not implemented; no account connected."
         )
-        for action in (self.new_action, self.refresh_action):
+        actions = [self.new_action, self.refresh_action]
+        if not self._demo:
+            self.manage_templates_action = toolbar.addAction("Templates")
+            actions.append(self.manage_templates_action)
+        for action in actions:
             button = toolbar.widgetForAction(action)
             if isinstance(button, QToolButton):
                 button.setAutoRaise(False)

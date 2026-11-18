@@ -119,6 +119,7 @@ class MailTemplate:
     name: str
     subject: str
     body: str
+    recipients: tuple[str, ...] = ()
 
 
 class MailRepository(Protocol):
