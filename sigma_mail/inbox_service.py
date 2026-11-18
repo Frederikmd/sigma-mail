@@ -6,6 +6,7 @@ import ssl
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -32,6 +33,7 @@ from .inbox_cache import (
     InboxSnapshot,
     SubmissionBlocked,
     TemplateConflict,
+    remote_folder_id,
 )
 from .models import (
     ContentResult,
@@ -46,6 +48,7 @@ from .models import (
 from .models import StorageFailure, Submission
 from .search_service import SearchService
 from .search_worker import SearchOutcome
+from .spam_filter import predict, SpamUnavailable
 from .validation import has_header_controls, recipient_keys, validate_submission
 
 MAILBOX_ERRORS = (
@@ -88,6 +91,47 @@ class InboxService:
 
     def snapshot(self) -> Future[InboxSnapshot]:
         return self._storage.submit(lambda: self._cache().snapshot())
+
+    def whitelist(self):
+        return self._storage.submit(lambda: self._cache().whitelist())
+
+    def change_whitelist(self, address: str, add: bool):
+        return self._storage.submit(
+            lambda: self._cache().change_whitelist(address, add)
+        )
+
+    def correct_spam(self, message: MessageSummary, spam: bool):
+        return self._storage.submit(
+            lambda: self._cache().store_classification(
+                message.gmail_message_id or message.id, spam, "manual"
+            )
+        )
+
+    def _classify(self, progress: Callable[[str], None]) -> str:
+        try:
+            candidates = self._storage.submit(
+                lambda: self._cache().classify_candidates()
+            ).result()
+            if not candidates:
+                return ""
+            progress("Classifying downloaded mail locally…")
+            for offset in range(0, len(candidates), 16):
+                batch = candidates[offset : offset + 16]
+                labels = predict([body for _, body, _ in batch])
+                results = [
+                    (identity, sender, label)
+                    for (identity, _, sender), label in zip(batch, labels)
+                    if label is not None
+                ]
+                self._storage.submit(self._save_model_results, results).result()
+        except SpamUnavailable as error:
+            return str(error)
+        except (OSError, sqlite3.Error):
+            return "Spam classification could not be saved."
+        return ""
+
+    def _save_model_results(self, results: list[tuple[str, str, bool]]) -> None:
+        self._cache().save_model_results(results)
 
     def search(self, query: str, advanced: bool) -> Future[SearchOutcome]:
         return self._search.start(query, advanced)
@@ -320,10 +364,26 @@ class InboxService:
                 folders = inbox.list_folders()
                 available = {folder.id: folder for folder in folders}
                 folder = available.get(folder_id, Folder("inbox", "Inbox"))
-                downloaded = self._download(inbox, access.account, folder, progress)
                 self._storage.submit(
                     lambda: self._cache().save_folders(folders)
                 ).result()
+                downloaded = self._download(inbox, access.account, folder, progress)
+                refresh_status = (
+                    f"{folder.name} refreshed. {downloaded} current messages."
+                )
+                if folder.id == "inbox":
+                    junk = [item for item in folders if item.role == "junk"]
+                    if len(junk) == 1:
+                        downloaded = self._download(
+                            inbox, access.account, junk[0], progress
+                        )
+                        refresh_status += (
+                            f" Gmail Spam refreshed. {downloaded} current messages."
+                        )
+                    else:
+                        refresh_status += (
+                            " Gmail did not identify a single Spam mailbox."
+                        )
                 credential_warning = ""
                 if access.remember and access.password:
                     try:
@@ -337,8 +397,9 @@ class InboxService:
                 if folder.id != folder_id
                 else ""
             )
+            spam_status = self._classify(progress)
             return MailboxResult(
-                f"{missing}{folder.name} refreshed. {downloaded} current messages.{credential_warning}",
+                f"{missing}{refresh_status}{credential_warning} {spam_status}".strip(),
                 online=True,
             )
         except MAILBOX_ERRORS as error:
@@ -372,15 +433,43 @@ class InboxService:
         messages: tuple[MessageSummary, ...],
         progress: Callable[[str], None],
     ) -> Future[MailboxResult]:
-        self._cancelled.clear()
-        return self._network.submit(
-            self._move_messages,
-            Access(account),
-            source,
-            destination,
-            messages,
-            progress,
+        return self.move_selection(
+            account, ((source, messages),), destination, progress
         )
+
+    def move_selection(
+        self,
+        account: str,
+        selection: tuple[tuple[Folder, tuple[MessageSummary, ...]], ...],
+        destination: Folder | None,
+        progress: Callable[[str], None],
+    ) -> Future[MailboxResult]:
+        self._cancelled.clear()
+        access = Access(account)
+        return self._network.submit(
+            self._mutate_sources,
+            selection,
+            partial(
+                self._move_messages, access, destination=destination, progress=progress
+            ),
+        )
+
+    @staticmethod
+    def _mutate_sources(
+        selection: tuple[tuple[Folder, tuple[MessageSummary, ...]], ...],
+        action: Callable[..., MailboxResult],
+    ) -> MailboxResult:
+        notes = []
+        for index, (source, messages) in enumerate(selection):
+            result = action(source=source, messages=messages)
+            notes.append(result.message)
+            if not result.online:
+                if index + 1 < len(selection):
+                    notes.append(
+                        "Messages from other source mailboxes were not changed."
+                    )
+                return MailboxResult("\n".join(notes), online=False)
+        return MailboxResult("\n".join(notes), online=True)
 
     def trash_messages(
         self,
@@ -399,7 +488,7 @@ class InboxService:
         epochs = set()
         for message in messages:
             parts = message.id.rsplit(":", 2)
-            folder_id = parts[0] if len(parts) == 3 else "inbox"
+            folder_id = remote_folder_id(message.id)
             if folder_id != source.id:
                 raise RefreshError("The selection changed. Select the messages again.")
             epoch, uid = map(int, parts[-2:])
@@ -418,8 +507,18 @@ class InboxService:
         messages: tuple[MessageSummary, ...],
         is_read: bool,
     ) -> Future[MailboxResult]:
+        return self.set_read_selection(account, ((source, messages),), is_read)
+
+    def set_read_selection(
+        self,
+        account: str,
+        selection: tuple[tuple[Folder, tuple[MessageSummary, ...]], ...],
+        is_read: bool,
+    ) -> Future[MailboxResult]:
         return self._network.submit(
-            self._set_read, Access(account), source, messages, is_read
+            self._mutate_sources,
+            selection,
+            partial(self._set_read, Access(account), is_read=is_read),
         )
 
     def _set_read(

@@ -6,13 +6,21 @@ from typing import Literal
 from PyQt6.QtCore import QObject, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtNetwork import QNetworkInformation
-from PyQt6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QLineEdit,
+    QInputDialog,
+    QToolBar,
+)
 
 from .composer import ComposerWindow
 from .composer_controller import prepare_draft
 from .gmail_imap import Access
 from .gmail_smtp import UNCERTAIN_MESSAGE
-from .inbox_cache import InboxSnapshot
+from .inbox_cache import InboxSnapshot, remote_folder_id
 from .inbox_service import InboxService, MailboxResult
 from .local_draft_controller import LocalDraftController
 from .models import (
@@ -37,6 +45,7 @@ class InboxController(QObject):
     refresh_ready = pyqtSignal(object)
     progress = pyqtSignal(str)
     search_ready = pyqtSignal(int, object)
+    spam_ready = pyqtSignal(object)
     _inbox = Folder("inbox", "Inbox")
 
     def __init__(self, service: InboxService, window: MailboxWindow) -> None:
@@ -66,6 +75,15 @@ class InboxController(QObject):
             self._network_info.reachabilityChanged.connect(self._reachability_changed)
 
         self._connect = window.add_connect_action()
+        toolbar = window.findChild(QToolBar)
+        toolbar.addAction("Sender whitelist").triggered.connect(self.manage_whitelist)
+        toolbar.addAction("Mark as spam").triggered.connect(
+            lambda: self.correct_spam(True)
+        )
+        toolbar.addAction("Mark as not spam").triggered.connect(
+            lambda: self.correct_spam(False)
+        )
+        self.spam_ready.connect(self._spam_finished, Qt.ConnectionType.QueuedConnection)
         self._connect.setEnabled(False)
         self._connect.triggered.connect(self.connect_account)
         window.refresh_action.triggered.connect(self.refresh)
@@ -99,6 +117,50 @@ class InboxController(QObject):
 
     def start(self) -> None:
         self._service.snapshot().add_done_callback(self.snapshot_ready.emit)
+
+    def correct_spam(self, spam: bool) -> None:
+        for message_id in self._selected_ids():
+            message = self._messages[message_id]
+            if not message.is_draft and self._folder_id != "sent":
+                self._service.correct_spam(message, spam).add_done_callback(
+                    self.spam_ready.emit
+                )
+
+    def _spam_finished(self, future) -> None:
+        if self._closing:
+            return
+        try:
+            result = future.result()
+        except Exception:
+            self._window.show_action_status("Could not update local spam settings.")
+            return
+        if isinstance(result, tuple):
+            choices = ("Add address", *result)
+            selected, ok = QInputDialog.getItem(
+                self._window,
+                "Sender whitelist",
+                "Choose an address to remove, or add an address",
+                choices,
+                editable=False,
+            )
+            if not ok:
+                return
+            if selected == "Add address":
+                selected, ok = QInputDialog.getText(
+                    self._window, "Add sender", "Sender email address"
+                )
+                if not ok:
+                    return
+                future = self._service.change_whitelist(selected, True)
+            else:
+                future = self._service.change_whitelist(selected, False)
+            future.add_done_callback(self.spam_ready.emit)
+            return
+        self._window.show_action_status("Local spam settings saved.")
+        self.start()
+
+    def manage_whitelist(self) -> None:
+        self._service.whitelist().add_done_callback(self.spam_ready.emit)
 
     def connect_account(self) -> None:
         if self._refreshing or self._closing:
@@ -186,13 +248,16 @@ class InboxController(QObject):
             None,
         )
 
-    def _move_destinations(self) -> tuple[Folder, ...]:
+    def _move_destinations(
+        self, selection: tuple[tuple[Folder, tuple[MessageSummary, ...]], ...]
+    ) -> tuple[Folder, ...]:
+        sources = {source.id for source, _ in selection}
         return tuple(
             folder
             for folder in (self._inbox, *self._snapshot.folders)
             if folder.role == "mail"
             and folder.provider_present
-            and folder.id != self._folder_id
+            and folder.id not in sources
         )
 
     def _selected_ids(self) -> tuple[str, ...]:
@@ -211,22 +276,35 @@ class InboxController(QObject):
             and bool(self._account)
         )
 
-    def _mutable_selection(self) -> tuple[Folder, tuple[MessageSummary, ...]] | None:
-        if self._search_view is not None:
-            return None
-        source = self._mail_folder(self._folder_id)
+    def _mutable_selection(
+        self,
+    ) -> tuple[tuple[Folder, tuple[MessageSummary, ...]], ...]:
         if (
-            not self._folder_actions_available()
-            or source is None
-            or not source.provider_present
+            self._search_view is not None
+            or self._folder_id in ("drafts", "sent")
+            or not self._folder_actions_available()
         ):
-            return None
-        messages = tuple(
-            self._messages[message_id] for message_id in self._selected_ids()
+            return ()
+        groups: dict[Folder, list[MessageSummary]] = {}
+        for message_id in self._selected_ids():
+            message = self._messages[message_id]
+            source = self._mail_folder(remote_folder_id(message.id))
+            if (
+                source is None
+                or not source.provider_present
+                or not message.provider_present
+            ):
+                return ()
+            groups.setdefault(source, []).append(message)
+        return tuple((source, tuple(messages)) for source, messages in groups.items())
+
+    @staticmethod
+    def _can_move(
+        selection: tuple[tuple[Folder, tuple[MessageSummary, ...]], ...],
+    ) -> bool:
+        return bool(selection) and all(
+            source.role in ("mail", "junk") for source, _ in selection
         )
-        if not messages or not all(mail.provider_present for mail in messages):
-            return None
-        return source, messages
 
     def _trash_available(self) -> bool:
         return (
@@ -240,12 +318,12 @@ class InboxController(QObject):
     def _update_folder_actions(self) -> None:
         available = self._folder_actions_available()
         selection = self._mutable_selection()
-        from_mail = selection is not None and selection[0].role == "mail"
-        messages = selection[1] if selection is not None else ()
+        from_mail = self._can_move(selection)
+        messages = tuple(mail for _, group in selection for mail in group)
         trash_available = self._trash_available()
         self._window.new_folder_action.setEnabled(available)
         self._window.move_action.setEnabled(
-            from_mail and bool(self._move_destinations())
+            from_mail and bool(self._move_destinations(selection))
         )
         self._window.delete_action.setEnabled(from_mail and trash_available)
         self._window.mark_read_action.setEnabled(
@@ -291,8 +369,8 @@ class InboxController(QObject):
 
     def move_selected(self) -> None:
         selection = self._mutable_selection()
-        destinations = self._move_destinations()
-        if selection is None or selection[0].role != "mail" or not destinations:
+        destinations = self._move_destinations(selection)
+        if not self._can_move(selection) or not destinations:
             return
         folder_id = self._window.choose_move_destination(destinations, None)
         destination = next(
@@ -301,44 +379,36 @@ class InboxController(QObject):
         if (
             destination is None
             or selection != self._mutable_selection()
-            or destination not in self._move_destinations()
+            or destination not in self._move_destinations(selection)
         ):
             return
-        source, messages = selection
         self._begin_operation("Moving messages in Gmail…")
-        self._service.move_messages(
+        self._service.move_selection(
             self._account,
-            source,
+            selection,
             destination,
-            messages,
             self.progress.emit,
         ).add_done_callback(self.refresh_ready.emit)
 
     def set_selected_read(self, is_read: bool) -> None:
         selection = self._mutable_selection()
-        if selection is None:
-            return
-        source, messages = selection
-        if all(mail.is_read == is_read for mail in messages):
+        if not selection or all(
+            mail.is_read == is_read for _, messages in selection for mail in messages
+        ):
             return
         desired = "read" if is_read else "unread"
         self._begin_operation(f"Marking messages as {desired} in Gmail…")
-        self._service.set_read(
-            self._account, source, messages, is_read
+        self._service.set_read_selection(
+            self._account, selection, is_read
         ).add_done_callback(self.refresh_ready.emit)
 
     def trash_selected(self) -> None:
         selection = self._mutable_selection()
-        if (
-            selection is None
-            or selection[0].role != "mail"
-            or not self._trash_available()
-        ):
+        if not self._can_move(selection) or not self._trash_available():
             return
-        source, messages = selection
         self._begin_operation("Moving messages to Gmail Trash…")
-        self._service.trash_messages(
-            self._account, source, messages, self.progress.emit
+        self._service.move_selection(
+            self._account, selection, None, self.progress.emit
         ).add_done_callback(self.refresh_ready.emit)
 
     def _show_progress(self, message: str) -> None:
@@ -392,7 +462,8 @@ class InboxController(QObject):
             self._inbox,
             Folder("drafts", "Drafts", role="drafts"),
             Folder("sent", "Sent (local)", role="sent"),
-            *self._snapshot.folders,
+            Folder("spam", "Spam (local)"),
+            *(folder for folder in self._snapshot.folders if folder.role != "junk"),
         )
         counts = {}
         for folder in folders:
@@ -422,19 +493,17 @@ class InboxController(QObject):
             self._start_refresh(Access(self._account), folder.id)
 
     def _folder_messages(self, folder_id: str) -> tuple[MessageSummary, ...]:
+        if folder_id in ("inbox", "spam"):
+            return tuple(
+                mail
+                for mail in self._snapshot.incoming_messages(online=self._online)
+                if (mail.id in self._snapshot.spam_ids) == (folder_id == "spam")
+            )
         if folder_id == "drafts":
             return self._snapshot.drafts
         if folder_id == "sent":
             return self._snapshot.sent
-        messages = (
-            tuple(
-                message
-                for message in self._snapshot.messages
-                if message.id not in self._snapshot.trashed_inbox_ids
-            )
-            if folder_id == self._inbox.id
-            else self._snapshot.folder_messages.get(folder_id, ())
-        )
+        messages = self._snapshot.folder_messages.get(folder_id, ())
         folder = self._mail_folder(folder_id)
         if self._online and folder is not None and folder.provider_present:
             return tuple(message for message in messages if message.provider_present)

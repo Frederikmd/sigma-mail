@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 class Folder:
     id: str
     name: str
-    role: Literal["mail", "drafts", "sent", "trash"] = "mail"
+    role: Literal["mail", "drafts", "sent", "trash", "junk"] = "mail"
     provider_present: bool = True
 
 

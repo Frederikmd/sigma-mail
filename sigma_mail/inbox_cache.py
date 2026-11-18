@@ -18,6 +18,7 @@ from .models import (
     MissingContent,
     Submission,
 )
+from .validation import recipient_keys
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,38 @@ class InboxSnapshot:
     folders: tuple[Folder, ...] = ()
     folder_messages: dict[str, tuple[MessageSummary, ...]] = field(default_factory=dict)
     trashed_inbox_ids: frozenset[str] = frozenset()
+    spam_ids: frozenset[str] = frozenset()
+
+    def incoming_messages(self, *, online: bool) -> tuple[MessageSummary, ...]:
+        # Keep the current remote copy's ID so mailbox actions use its real UID.
+        incoming = {}
+        for mail in self.messages:
+            if mail.id in self.trashed_inbox_ids or (
+                online and not mail.provider_present
+            ):
+                continue
+            key = mail.gmail_message_id or mail.id
+            if key not in incoming or mail.provider_present:
+                incoming[key] = mail
+        for folder in self.folders:
+            if folder.role != "junk":
+                continue
+            for mail in self.folder_messages.get(folder.id, ()):
+                if not mail.provider_present:
+                    continue
+                key = mail.gmail_message_id or mail.id
+                if key not in incoming or not incoming[key].provider_present:
+                    incoming[key] = mail
+        return tuple(
+            sorted(
+                incoming.values(), key=lambda mail: (mail.date, mail.id), reverse=True
+            )
+        )
+
+
+def remote_folder_id(message_id: str) -> str:
+    parts = message_id.rsplit(":", 2)
+    return parts[0] if len(parts) == 3 else "inbox"
 
 
 class DraftConflict(Exception):
@@ -65,6 +98,12 @@ class InboxCache:
                 CREATE TABLE IF NOT EXISTS profile (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     account TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS spam_labels (
+                    identity TEXT PRIMARY KEY, spam INTEGER NOT NULL, source TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sender_whitelist (
+                    address TEXT PRIMARY KEY
                 );
                 CREATE TABLE IF NOT EXISTS inbox (
                     uid_validity INTEGER NOT NULL,
@@ -340,6 +379,20 @@ class InboxCache:
                 or mail.gmail_message_id in gmail_ids_in_trash
             )
         )
+        spam_keys = {
+            row[0]
+            for row in self._db.execute(
+                "SELECT identity FROM spam_labels WHERE spam = 1"
+            )
+        }
+        spam_ids = frozenset(
+            mail.id
+            for mail in (
+                *messages,
+                *(mail for rows in by_folder.values() for mail in rows),
+            )
+            if (mail.gmail_message_id or mail.id) in spam_keys
+        )
         return InboxSnapshot(
             self.account,
             tuple(messages),
@@ -353,7 +406,92 @@ class InboxCache:
                 for folder_id, rows in by_folder.items()
             },
             trashed_inbox_ids,
+            spam_ids,
         )
+
+    def whitelist(self) -> tuple[str, ...]:
+        return tuple(
+            row[0]
+            for row in self._db.execute(
+                "SELECT address FROM sender_whitelist ORDER BY address"
+            )
+        )
+
+    def change_whitelist(self, address: str, add: bool) -> None:
+        keys = recipient_keys(address)
+        if len(keys) != 1:
+            raise ValueError("Enter one complete email address.")
+        with self._db:
+            if add:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO sender_whitelist VALUES (?)", keys
+                )
+            else:
+                self._db.execute("DELETE FROM sender_whitelist WHERE address = ?", keys)
+
+    @staticmethod
+    def _sender_key(sender: str) -> str:
+        try:
+            keys = recipient_keys(sender)
+        except ValueError:
+            return ""
+        return keys[0] if len(keys) == 1 else ""
+
+    def classify_candidates(self) -> list[tuple[str, str, str]]:
+        whitelist = set(self.whitelist())
+        known = {row[0] for row in self._db.execute("SELECT identity FROM spam_labels")}
+        candidates = []
+        rows = self._db.execute("""
+            SELECT headers, body FROM inbox WHERE present = 1
+            UNION ALL
+            SELECT m.headers, m.body
+            FROM folder_messages AS m JOIN gmail_folders AS f ON f.id = m.folder_id
+            WHERE m.present = 1 AND f.present = 1 AND f.role = 'junk'
+            """).fetchall()
+        for headers, body in rows:
+            mail = self._summary(headers, 1)
+            key = mail.gmail_message_id or mail.id
+            if key in known:
+                continue
+            sender = self._sender_key(mail.sender)
+            if sender in whitelist:
+                self.store_classification(key, False, "whitelist")
+            elif body and body.strip():
+                candidates.append((key, body, sender))
+            else:
+                # Another mailbox copy may have the complete body.
+                continue
+            known.add(key)
+        return candidates
+
+    def save_model_results(self, results: list[tuple[str, str, bool]]) -> None:
+        whitelist = set(self.whitelist())
+        with self._db:
+            # A manual correction may have arrived while inference was running.
+            self._db.executemany(
+                "INSERT OR IGNORE INTO spam_labels VALUES (?, ?, ?)",
+                [
+                    (
+                        (key, False, "whitelist")
+                        if sender in whitelist
+                        else (key, spam, "model")
+                    )
+                    for key, sender, spam in results
+                ],
+            )
+
+    def store_classification(self, identity: str, spam: bool, source: str) -> None:
+        with self._db:
+            if source == "manual":
+                self._db.execute(
+                    "INSERT INTO spam_labels VALUES (?, ?, ?) ON CONFLICT(identity) DO UPDATE SET spam=excluded.spam, source=excluded.source",
+                    (identity, spam, source),
+                )
+            else:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO spam_labels VALUES (?, ?, ?)",
+                    (identity, spam, source),
+                )
 
     @staticmethod
     def _draft_summary(

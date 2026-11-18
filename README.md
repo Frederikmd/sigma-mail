@@ -1,5 +1,45 @@
 # Σ Mail
 
+## Local spam classifier
+
+The selected experiment export is epoch 2 at
+`E:\Machine Learning\distilbert-email-experiment\runs\full\model`.
+Its saved DistilBERT uncased tokenizer, label mappings (0 = Not spam, 1 = Spam),
+and threshold 0.5 are used with CPU eager inference. The adapter imports the
+experiment's `preprocessing.py` and calls its `encode_body`, including NFKC,
+whitespace normalization and the 255/127/128 token excerpts within 512 tokens.
+The existing experiment virtual environment supplies PyTorch 2.6.0 and
+Transformers 4.51.3. Configure these paths before starting from the repository root.
+
+```powershell
+$env:SIGMA_MAIL_SPAM_MODEL = 'E:\Machine Learning\distilbert-email-experiment\runs\full\model'
+$env:SIGMA_MAIL_SPAM_PYTHON = 'E:\Machine Learning\distilbert-email-experiment\.venv\Scripts\python.exe'
+$env:SIGMA_MAIL_SPAM_PREPROCESSING = 'E:\Machine Learning\distilbert-email-experiment\preprocessing.py'
+.\.venv\Scripts\python.exe -m sigma_mail
+```
+
+Refreshing Inbox downloads both Gmail Inbox and the Gmail Spam mailbox identified
+by IMAP's `\Junk` attribute. Gmail's label is kept separate from the local spam
+decision. Local Inbox shows mail classified as Not spam, whitelisted mail, and
+incoming mail that could not yet be classified. **Spam (local)** shows only mail
+classified as Spam or manually marked as spam. Neither classification nor manual
+correction changes Gmail folder membership.
+
+The separate CPU process uses local files only and has a 120-second deadline per
+batch. Missing dependencies, weights or inference failures leave mail readable
+and report that filtering is unavailable. HTML-only and oversized bodies remain
+unavailable for classification.
+
+**Sender whitelist** adds or removes one parsed address at a time. Matching keeps
+the local part exact and normalizes the domain. Whitelisted senders bypass inference.
+Removal affects future classification.
+Select mail and use **Mark as spam** or **Mark as not spam** to correct it locally.
+Manual labels survive refresh and restart. Gmail mailbox membership is unaffected.
+The experiment's synthetic meeting example is a known false positive.
+
+Weights, training data, experiment caches and personal input files stay outside
+this repository. Git ignore rules also exclude common model and experiment artifacts.
+
 Σ Mail is a PyQt6 email client. It downloads Gmail mail over IMAP with TLS and
 saves headers and supported plain-text bodies in SQLite. Cached folders and
 local drafts are available after an offline restart. Connect or refresh online

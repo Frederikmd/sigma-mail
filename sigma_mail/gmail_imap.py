@@ -158,8 +158,10 @@ class GmailInbox:
             flags, wire_name = match.groups()
             attributes = set(flags.lower().split())
             is_trash = rb"\trash" in attributes
+            is_junk = rb"\junk" in attributes
             if rb"\noselect" in attributes or (
-                not is_trash and SYSTEM_FOLDER_FLAGS.intersection(attributes)
+                not (is_trash or is_junk)
+                and SYSTEM_FOLDER_FLAGS.intersection(attributes)
             ):
                 continue
             if literal is not None:
@@ -171,6 +173,9 @@ class GmailInbox:
                 raise RefreshError("Gmail returned an invalid folder name.")
             if is_trash:
                 folders.append(Folder(LABEL_PREFIX + name, "Trash", role="trash"))
+                continue
+            if is_junk:
+                folders.append(Folder(LABEL_PREFIX + name, "Gmail Spam", role="junk"))
                 continue
             upper_name = name.upper()
             if upper_name == "INBOX" or upper_name.startswith(

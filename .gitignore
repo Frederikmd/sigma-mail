@@ -2,3 +2,12 @@
 .qa/
 __pycache__/
 *.py[cod]
+*.safetensors
+*.pt
+*.bin
+my_email.txt
+runs/
+results/
+data/
+cache/
+.cache/
