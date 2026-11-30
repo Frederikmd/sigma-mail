@@ -40,6 +40,7 @@ class InboxSnapshot:
     trashed_inbox_ids: frozenset[str] = frozenset()
     spam_ids: frozenset[str] = frozenset()
     classified_ids: frozenset[str] = frozenset()
+    spam_sources: dict[str, str] = field(default_factory=dict)
 
     def incoming_messages(self, *, online: bool) -> tuple[MessageSummary, ...]:
         # Keep the current remote copy's ID so mailbox actions use its real UID.
@@ -389,14 +390,23 @@ class InboxCache:
                 or mail.gmail_message_id in gmail_ids_in_trash
             )
         )
-        labels = dict(self._db.execute("SELECT identity, spam FROM spam_labels"))
+        labels = {
+            identity: (spam, source)
+            for identity, spam, source in self._db.execute(
+                "SELECT identity, spam, source FROM spam_labels"
+            )
+        }
         copies = (*messages, *(mail for rows in by_folder.values() for mail in rows))
-        spam_ids = frozenset(
-            mail.id for mail in copies if labels.get(mail.gmail_message_id or mail.id)
-        )
-        classified_ids = frozenset(
-            mail.id for mail in copies if (mail.gmail_message_id or mail.id) in labels
-        )
+        spam_sources = {}
+        classified_ids = set()
+        for mail in copies:
+            label = labels.get(mail.gmail_message_id or mail.id)
+            if label is None:
+                continue
+            spam, source = label
+            classified_ids.add(mail.id)
+            if spam:
+                spam_sources[mail.id] = source
         return InboxSnapshot(
             self.account,
             tuple(messages),
@@ -410,8 +420,9 @@ class InboxCache:
                 for folder_id, rows in by_folder.items()
             },
             trashed_inbox_ids,
-            spam_ids,
-            classified_ids,
+            frozenset(spam_sources),
+            frozenset(classified_ids),
+            spam_sources,
         )
 
     def whitelist(self) -> tuple[str, ...]:
@@ -431,8 +442,37 @@ class InboxCache:
                 self._db.execute(
                     "INSERT OR IGNORE INTO sender_whitelist VALUES (?)", keys
                 )
+                self._clear_model_spam_for_sender(keys[0])
             else:
                 self._db.execute("DELETE FROM sender_whitelist WHERE address = ?", keys)
+
+    def _clear_model_spam_for_sender(self, address: str) -> None:
+        rows = self._db.execute("""
+            WITH cached_headers AS (
+                SELECT headers FROM inbox
+                UNION ALL
+                SELECT headers FROM folder_messages
+            )
+            SELECT label.identity, json_extract(mail.headers, '$.sender')
+            FROM cached_headers AS mail
+            JOIN spam_labels AS label ON label.identity = COALESCE(
+                NULLIF(json_extract(mail.headers, '$.gmail_message_id'), ''),
+                json_extract(mail.headers, '$.id')
+            )
+            WHERE label.spam = 1 AND label.source = 'model'
+            """)
+        matches = {
+            (identity,)
+            for identity, sender in rows
+            if self._sender_key(sender or "") == address
+        }
+        self._db.executemany(
+            """
+            UPDATE spam_labels SET spam = 0, source = 'whitelist'
+            WHERE identity = ? AND spam = 1 AND source = 'model'
+            """,
+            matches,
+        )
 
     @staticmethod
     def _sender_key(sender: str) -> str:

@@ -2,19 +2,18 @@
 
 ## Local spam classifier
 
-The selected experiment export is epoch 2 at
-`E:\Machine Learning\distilbert-email-experiment\runs\full\model`.
-Its saved DistilBERT uncased tokenizer, label mappings (0 = Not spam, 1 = Spam),
-and threshold 0.5 are used with CPU eager inference. The adapter imports the
-experiment's `preprocessing.py` and calls its `encode_body`, including NFKC,
-whitespace normalization and the 255/127/128 token excerpts within 512 tokens.
-The existing experiment virtual environment supplies PyTorch 2.6.0 and
-Transformers 4.51.3. Configure these paths before starting from the repository root.
+Σ Mail loads the epoch 2 DistilBERT export from `sigma_mail/spam_model/`. It
+uses the saved tokenizer, label mapping (0 = Not spam, 1 = Spam), and threshold
+of 0.5. The app contains the inference preprocessing and uses its own Python
+environment. The training project and environment variables are not needed
+at launch.
+
+For a fresh Windows x64 checkout, place the exported model files from
+`runs/full/model/` directly in `sigma_mail/spam_model/`. Install the CPU runtime
+once after setting up the app environment:
 
 ```powershell
-$env:SIGMA_MAIL_SPAM_MODEL = 'E:\Machine Learning\distilbert-email-experiment\runs\full\model'
-$env:SIGMA_MAIL_SPAM_PYTHON = 'E:\Machine Learning\distilbert-email-experiment\.venv\Scripts\python.exe'
-$env:SIGMA_MAIL_SPAM_PREPROCESSING = 'E:\Machine Learning\distilbert-email-experiment\preprocessing.py'
+.\.venv\Scripts\python.exe -m pip install -r requirements-spam.txt
 .\.venv\Scripts\python.exe -m sigma_mail
 ```
 
@@ -25,8 +24,10 @@ unclassified Gmail Inbox mail. **Gmail Spam (unclassified)** keeps unclassified
 Junk mail in its original context. **Spam (local)** shows mail classified as Spam
 or manually marked as spam. These local decisions do not change Gmail membership.
 
-The separate CPU process uses local files only and has a 120-second deadline per
-batch. Missing dependencies, weights or inference failures leave mail readable
+Once a refresh is saved, mailbox actions are available while spam classification
+runs in the background. The separate CPU process uses local files only and has
+a 120-second deadline per batch. Missing dependencies, weights or inference
+failures leave mail readable
 and report that filtering is unavailable. Body extraction prefers usable plain
 text, falls back to visible HTML text, and excludes attachments and nested emails.
 Oversized bodies remain unavailable for classification.
@@ -36,13 +37,15 @@ whether to add it to the spam model.
 
 **Sender whitelist** adds or removes one parsed address at a time. Matching keeps
 the local part exact and normalizes the domain. Whitelisted senders bypass inference.
-Removal affects future classification.
+Adding a sender also returns their existing model-marked spam to local Inbox.
+Manual labels stay in place. Removal affects future classification.
 Select mail and use **Mark as spam** or **Mark as not spam** to correct it locally.
 Manual labels survive refresh and restart. Gmail mailbox membership is unaffected.
 The experiment's synthetic meeting example is a known false positive.
 
-Weights, training data, experiment caches and personal input files stay outside
-this repository. Git ignore rules also exclude common model and experiment artifacts.
+The local model folder is ignored by Git, so a fresh clone needs a copy of the
+export. Training data, experiment caches and personal input files stay outside
+the app.
 
 Σ Mail is a PyQt6 email client. It downloads Gmail mail over IMAP with TLS and
 saves headers and supported bodies as text in SQLite. Cached folders and
@@ -74,7 +77,8 @@ py -3.11 -m venv .venv
 2. In Σ Mail select **Connect to Gmail** and enter the test account address and app
    password. This downloads Inbox. Select the seeded message and check the sender,
    recipient, subject, date and full body. The optional **Remember** checkbox stores
-   the password in Windows Credential Locker. Otherwise it lasts for this session.
+   the password in Windows Credential Locker. On the next launch, **Connect to Gmail**
+   tries that saved password first. Unsaved passwords last only for the session.
 3. Select **Refresh** again and verify that the seeded message appears exactly once.
 4. Close Σ Mail completely, disconnect Windows from the network and launch it again
    with the same command. Select the message in **Offline cache** and compare the

@@ -1,0 +1,168 @@
+"""Shared styling for the mailbox, composer and dialogs."""
+
+from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtGui import QColor, QFont, QPalette
+from PyQt6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QComboBox,
+    QListWidget,
+    QTreeWidget,
+    QWidget,
+)
+
+
+class ClickCursor(QObject):
+    """Show the pointing hand only where an enabled control can be used."""
+
+    def eventFilter(self, widget: QObject, event: QEvent) -> bool:
+        kind = event.type()
+        if kind in (QEvent.Type.Polish, QEvent.Type.EnabledChange):
+            if isinstance(widget, QAbstractButton) or (
+                isinstance(widget, QComboBox) and not widget.isEditable()
+            ):
+                if widget.isEnabled():
+                    widget.setCursor(Qt.CursorShape.PointingHandCursor)
+                else:
+                    widget.unsetCursor()
+            elif isinstance(widget, (QListWidget, QTreeWidget)):
+                widget.viewport().setMouseTracking(True)
+                if not widget.isEnabled():
+                    widget.viewport().unsetCursor()
+        elif kind in (QEvent.Type.Enter, QEvent.Type.MouseMove, QEvent.Type.Leave):
+            if isinstance(widget, QWidget):
+                view = widget.parentWidget()
+                if (
+                    isinstance(view, (QListWidget, QTreeWidget))
+                    and widget is view.viewport()
+                ):
+                    self._update_row_cursor(view, widget, event)
+        return False
+
+    @staticmethod
+    def _update_row_cursor(view, viewport, event) -> None:
+        cursor = Qt.CursorShape.ArrowCursor
+        if view.isEnabled() and event.type() != QEvent.Type.Leave:
+            index = view.indexAt(event.position().toPoint())
+            selectable = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            if index.isValid() and index.flags() & selectable == selectable:
+                cursor = Qt.CursorShape.PointingHandCursor
+        if viewport.cursor().shape() != cursor:
+            if cursor == Qt.CursorShape.ArrowCursor:
+                viewport.unsetCursor()
+            else:
+                viewport.setCursor(cursor)
+
+
+def apply_appearance(app: QApplication) -> None:
+    app.setStyle("Fusion")
+    app.setFont(QFont("Segoe UI", 10))
+    palette = app.palette()
+    colors = {
+        QPalette.ColorRole.Window: "#eef2f6",
+        QPalette.ColorRole.WindowText: "#17283b",
+        QPalette.ColorRole.Base: "#ffffff",
+        QPalette.ColorRole.AlternateBase: "#f3f6fa",
+        QPalette.ColorRole.Text: "#17283b",
+        QPalette.ColorRole.PlaceholderText: "#536479",
+        QPalette.ColorRole.Button: "#ffffff",
+        QPalette.ColorRole.ButtonText: "#17283b",
+        QPalette.ColorRole.Highlight: "#cfe3f6",
+        QPalette.ColorRole.HighlightedText: "#102e4f",
+        QPalette.ColorRole.ToolTipBase: "#ffffff",
+        QPalette.ColorRole.ToolTipText: "#17283b",
+    }
+    for role, color in colors.items():
+        palette.setColor(role, QColor(color))
+    for role in (
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.ButtonText,
+    ):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#59697c"))
+    app.setPalette(palette)
+    app.setStyleSheet(STYLESHEET)
+    app.installEventFilter(ClickCursor(app))
+
+
+STYLESHEET = """
+QToolBar {
+    background: #ffffff;
+    border: 0;
+    border-bottom: 1px solid #bfcbd7;
+    padding: 7px 12px;
+    spacing: 6px;
+}
+QFrame[mailPane="true"] {
+    background: #ffffff;
+    border: 1px solid #c3ceda;
+    border-radius: 6px;
+}
+QSplitter::handle { background: #d7dfe8; }
+QSplitter::handle:hover { background: #91a8bf; }
+
+QLabel[muted="true"] { color: #45596f; }
+QLabel[validationError="true"] { color: #8a241f; }
+QLabel[spamIndicator="true"] { color: #8a241f; font-weight: 600; }
+
+QPushButton, QToolButton {
+    background: #ffffff;
+    border: 1px solid #8496a9;
+    border-radius: 4px;
+    min-height: 24px;
+    padding: 3px 9px;
+}
+QPushButton:enabled:hover, QToolButton:enabled:hover { background: #e3effb; }
+QPushButton:enabled:hover:!focus, QToolButton:enabled:hover:!focus {
+    border-color: #51779c;
+}
+QPushButton:enabled:pressed, QToolButton:enabled:pressed { background: #d0e3f6; }
+QPushButton[primary="true"], QToolButton[primary="true"], QPushButton:default {
+    background: #244e75;
+    border-color: #244e75;
+    color: #ffffff;
+}
+QPushButton[primary="true"]:enabled:hover, QToolButton[primary="true"]:enabled:hover,
+QPushButton:default:enabled:hover { background: #34668f; }
+QPushButton:disabled, QToolButton:disabled {
+    background: #e9eef4;
+    border-color: #c3ceda;
+    color: #536479;
+}
+
+QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget {
+    background: #ffffff;
+    border: 1px solid #8496a9;
+    border-radius: 4px;
+}
+QLineEdit { min-height: 24px; padding: 3px 7px; }
+QComboBox { min-height: 30px; }
+QComboBox:enabled:hover { background-color: #e3effb; }
+QCheckBox:enabled:hover { color: #244e75; }
+QLineEdit:disabled, QPlainTextEdit:disabled {
+    background: #e9eef4;
+}
+QLineEdit:focus, QPlainTextEdit:focus, QListWidget:focus, QTreeWidget:focus,
+QPushButton:focus, QToolButton:focus, QComboBox:focus {
+    border: 2px solid #086898;
+}
+QLineEdit:focus { padding: 2px 6px; }
+QPushButton:focus, QToolButton:focus { padding: 2px 8px; }
+QPushButton[primary="true"]:focus, QToolButton[primary="true"]:focus,
+QPushButton:default:focus { border-color: #83cfff; }
+QListWidget::item, QTreeWidget::item { padding: 7px 6px; }
+QListWidget::item:enabled:hover:!selected, QTreeWidget::item:enabled:hover:!selected {
+    background: #e3effb;
+}
+QHeaderView::section {
+    background: #edf2f7;
+    color: #30475f;
+    border: 0;
+    border-right: 1px solid #c3ceda;
+    border-bottom: 1px solid #c3ceda;
+    padding: 6px 5px;
+    font-weight: 600;
+}
+QStatusBar { background: #eef2f6; }
+QStatusBar::item { border: 0; }
+"""

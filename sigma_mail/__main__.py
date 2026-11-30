@@ -7,9 +7,9 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from PyQt6.QtCore import QStandardPaths
-from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QApplication
 
+from .appearance import apply_appearance
 from .controller import MailboxController
 from .inbox_controller import InboxController
 from .inbox_service import InboxService
@@ -26,7 +26,7 @@ def main(argv: Sequence[str] = ()) -> int:
     options = parser.parse_args(argv)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Σ Mail")
-    app.setFont(QFont("Segoe UI", 10))
+    apply_appearance(app)
     window = MailboxWindow(demo=options.demo)
     if options.demo:
         controller = MailboxController(create_demo_repository(), window, DEMO_SENDER)

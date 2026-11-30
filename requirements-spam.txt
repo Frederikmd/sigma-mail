@@ -1,0 +1,6 @@
+# CPU inference runtime for the Windows x64 / Python 3.11 app.
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.6.0%2Bcpu-cp311-cp311-win_amd64.whl
+transformers==4.51.3
+tokenizers==0.21.1
+safetensors==0.5.3
+numpy==2.2.5

@@ -40,12 +40,15 @@ class ComposerWindow(QWidget):
         self.resize(760, 710)
         self.setMinimumSize(620, 590)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(9)
         self.notice = QLabel(
             "Demo - fictional data; no account connected.\n"
             "Temporary draft: saved only until this application closes."
             if demo
             else "This draft is stored on this device and can be edited offline."
         )
+        self.notice.setProperty("muted", True)
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
 
@@ -53,6 +56,9 @@ class ComposerWindow(QWidget):
         self.mode_status.setWordWrap(True)
         layout.addWidget(self.mode_status)
         form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(7)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.to_field = QLineEdit()
         self.cc_field = QLineEdit()
         self.bcc_field = QLineEdit()
@@ -71,10 +77,11 @@ class ComposerWindow(QWidget):
             panel = QWidget()
             row = QVBoxLayout(panel)
             row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(4)
             error = QLabel()
             error.setTextFormat(Qt.TextFormat.PlainText)
             error.setWordWrap(True)
-            error.setStyleSheet("color: #a52720;")
+            error.setProperty("validationError", True)
             error.setAccessibleName(f"{key.upper()} validation error")
             error.hide()
             self.field_errors[key] = error
@@ -88,6 +95,7 @@ class ComposerWindow(QWidget):
         body_label = QLabel("&Body:")
         self.body_field = QPlainTextEdit()
         self.body_field.setAccessibleName("Draft body")
+        self.body_field.document().setDocumentMargin(10)
         self.body_field.setTabChangesFocus(True)
         self.body_field.textChanged.connect(self.content_changed.emit)
         body_label.setBuddy(self.body_field)
@@ -99,6 +107,10 @@ class ComposerWindow(QWidget):
         template_row.setContentsMargins(0, 0, 0, 0)
         template_label = QLabel("&Template:")
         self.templates = QComboBox()
+        self.templates.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.templates.setMinimumContentsLength(8)
         self.templates.setAccessibleName("Template")
         template_label.setBuddy(self.templates)
         self.apply_button = QPushButton("Apply template" if demo else "Use template")
@@ -121,6 +133,10 @@ class ComposerWindow(QWidget):
         suggestion_row.setContentsMargins(0, 0, 0, 0)
         suggestion_label = QLabel("S&uggested template:")
         self.suggestions = QComboBox()
+        self.suggestions.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.suggestions.setMinimumContentsLength(8)
         self.suggestions.setAccessibleName("Suggested template")
         suggestion_label.setBuddy(self.suggestions)
         self.use_suggestion_button = QPushButton("Use suggestion")
@@ -137,6 +153,7 @@ class ComposerWindow(QWidget):
         layout.addWidget(self.save_status)
         buttons = QHBoxLayout()
         self.send_button = QPushButton("Send (simulated)" if demo else "Send")
+        self.send_button.setProperty("primary", True)
         self.send_button.clicked.connect(lambda: self.send_requested.emit())
         self.save_button = QPushButton("Save draft")
         self.save_button.clicked.connect(lambda: self.save_requested.emit())
@@ -153,10 +170,6 @@ class ComposerWindow(QWidget):
         else:
             self.save_template_button.hide()
             self.manage_templates_button.hide()
-        self.setStyleSheet(
-            "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus "
-            "{ border: 2px solid #365779; }"
-        )
         save_action = QAction(self)
         save_action.setShortcut("Ctrl+S")
         save_action.triggered.connect(lambda: self.save_requested.emit())

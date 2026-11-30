@@ -47,6 +47,10 @@ class RefreshError(Exception):
     """An IMAP error safe to present without server replies or credentials."""
 
 
+class AppPasswordRequired(RefreshError):
+    """Gmail access needs a new or explicitly entered app password."""
+
+
 class MailboxOutcomeUnknown(RefreshError):
     """A write was attempted and its full effect could not be confirmed."""
 
@@ -137,7 +141,7 @@ class GmailInbox:
         except imaplib.IMAP4.abort:
             raise
         except imaplib.IMAP4.error:
-            raise RefreshError(
+            raise AppPasswordRequired(
                 "Gmail rejected the sign-in. Check the address and app password."
             ) from None
 
