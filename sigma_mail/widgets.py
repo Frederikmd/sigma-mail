@@ -1,6 +1,14 @@
 """Mailbox presentation: supplied data in, stable IDs out; no storage access."""
 
-from PyQt6.QtCore import QItemSelectionModel, Qt, QSignalBlocker, pyqtSignal
+from PyQt6.QtCore import (
+    QEvent,
+    QItemSelectionModel,
+    QRect,
+    QSize,
+    Qt,
+    QSignalBlocker,
+    pyqtSignal,
+)
 from PyQt6.QtGui import QAction, QCloseEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -9,6 +17,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QInputDialog,
     QLabel,
     QListWidget,
@@ -17,7 +26,11 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTreeWidget,
     QTreeWidgetItem,
     QToolBar,
@@ -34,6 +47,41 @@ from .models import (
     MissingContent,
     StorageFailure,
 )
+
+
+class FolderItemDelegate(QStyledItemDelegate):
+    """Give wrapped folder names and counts enough height at the current width."""
+
+    def __init__(self, view: QListWidget) -> None:
+        super().__init__(view)
+        view.viewport().installEventFilter(self)
+
+    def eventFilter(self, widget, event) -> bool:
+        if event.type() == QEvent.Type.Resize and widget is self.parent().viewport():
+            self.parent().scheduleDelayedItemsLayout()
+        return super().eventFilter(widget, event)
+
+    def sizeHint(self, option, index) -> QSize:
+        view = self.parent()
+        measure = QStyleOptionViewItem(option)
+        self.initStyleOption(measure, index)
+        line_height = measure.fontMetrics.height()
+        measure.rect = QRect(0, 0, view.viewport().width(), line_height)
+        style = view.style()
+        text_rect = style.subElementRect(
+            QStyle.SubElement.SE_ItemViewItemText, measure, view
+        )
+        margin = style.pixelMetric(
+            QStyle.PixelMetric.PM_FocusFrameHMargin, measure, view
+        )
+        text_width = max(1, text_rect.width() - 2 * (margin + 1))
+        bounds = measure.fontMetrics.boundingRect(
+            QRect(0, 0, text_width, 0), Qt.TextFlag.TextWordWrap, measure.text
+        )
+        # The base hint supplies the style's padding; count wrapped lines only once.
+        measure.features &= ~QStyleOptionViewItem.ViewItemFeature.WrapText
+        base_height = super().sizeHint(measure, index).height()
+        return QSize(1, base_height + max(0, bounds.height() - line_height))
 
 
 class MailboxWindow(QMainWindow):
@@ -58,12 +106,18 @@ class MailboxWindow(QMainWindow):
         super().__init__()
         self._demo = demo
         self.setWindowTitle("Σ Mail - Fictional demo" if demo else "Σ Mail - Gmail")
-        self.resize(1240, 820)
+        self.resize(1240, 780)
         self.setMinimumSize(940, 640)
 
         self.folders = QListWidget()
+        self.folders.setProperty("folderSidebar", True)
         self.folders.setAccessibleName("Folders")
-        self.folders.setMinimumWidth(130)
+        self.folders.setMinimumWidth(180)
+        self.folders.setWordWrap(True)
+        self.folders.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.folders.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.folders.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.folders.setItemDelegate(FolderItemDelegate(self.folders))
         self.folders.currentItemChanged.connect(self._folder_changed)
 
         self.messages = QTreeWidget()
@@ -81,10 +135,10 @@ class MailboxWindow(QMainWindow):
         )
         self.messages.setAllColumnsShowFocus(True)
         self.messages.setAlternatingRowColors(True)
-        self.messages.setMinimumWidth(290)
-        self.messages.setColumnWidth(0, 155)
-        self.messages.setColumnWidth(1, 175)
+        self.messages.setMinimumWidth(326)
+        self.messages.setColumnWidth(0, 177)
         self.messages.header().setStretchLastSection(False)
+        self.messages.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.messages.header().setSectionResizeMode(
             2, QHeaderView.ResizeMode.ResizeToContents
         )
@@ -94,21 +148,27 @@ class MailboxWindow(QMainWindow):
         )
 
         self.list_state = self._plain_label("")
+        self.list_state.setProperty("muted", True)
         self._unselected_list_state = ""
         self._cache_coverage = ""
         self.messages.itemSelectionChanged.connect(self._update_message_list_state)
         self.subject = self._plain_label("No message selected")
         subject_font = self.subject.font()
-        subject_font.setPointSize(14)
+        subject_font.setPointSize(16)
         subject_font.setBold(True)
         self.subject.setFont(subject_font)
         self.headers = self._plain_label("")
+        self.headers.setProperty("muted", True)
+        self.spam_indicator = self._plain_label("")
+        self.spam_indicator.setProperty("spamIndicator", True)
         self.content_state = self._plain_label("")
+        self.content_state.setProperty("muted", True)
         self.body = QPlainTextEdit()
         self.body.setAccessibleName("Message body")
         self.body.setReadOnly(True)
         self.body.setTabChangesFocus(True)
-        self.body.setMinimumWidth(280)
+        self.body.setMinimumWidth(294)
+        self.body.document().setDocumentMargin(11)
 
         self._add_actions()
         new_folder_button = self._action_button(self.new_folder_action)
@@ -117,10 +177,13 @@ class MailboxWindow(QMainWindow):
         )
         message_pane = self._pane("Messages", self.list_state, self.messages)
         reading_actions = self._reading_controls()
+        sender_info = () if demo else (self._sender_controls(),)
         reading_pane = self._pane(
             "Reading pane",
             self.subject,
+            *sender_info,
             self.headers,
+            self.spam_indicator,
             self.content_state,
             self.body,
             reading_actions,
@@ -131,17 +194,19 @@ class MailboxWindow(QMainWindow):
         self.splitter.addWidget(folder_pane)
         self.splitter.addWidget(message_pane)
         self.splitter.addWidget(reading_pane)
-        self.splitter.setSizes([170, 460, 590])
+        self.splitter.setSizes([248, 488, 476])
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 2)
         central = QWidget()
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(6, 4, 6, 0)
+        layout.setContentsMargins(14, 9, 14, 8)
+        layout.setSpacing(9)
         self.demo_status = self._plain_label(
             "Demo · No account connected · Changes reset on exit."
             if demo
             else "Opening local Inbox cache…"
         )
+        self.demo_status.setProperty("muted", True)
         layout.addWidget(self.demo_status)
         search_controls = self._search_controls()
         simulation_controls = self._simulation_controls()
@@ -160,17 +225,18 @@ class MailboxWindow(QMainWindow):
         self.action_status = self._plain_label("")
         self.statusBar().addWidget(self.action_status, 1)
         self.action_status.hide()
-        self.setStyleSheet(
-            "QListWidget:focus, QTreeWidget:focus, QPlainTextEdit:focus "
-            "{ border: 2px solid #365779; }"
-            "QListWidget::item, QTreeWidget::item { padding: 7px 3px; }"
-        )
+        self.spam_status = self._plain_label("")
+        self.statusBar().addPermanentWidget(self.spam_status)
+        self.spam_status.hide()
         QWidget.setTabOrder(self.folders, self.messages)
-        QWidget.setTabOrder(self.messages, self.body)
+        whitelist_button = () if demo else (self.whitelist_sender_button,)
         reading_tab_order = (
+            self.messages,
+            *whitelist_button,
             self.body,
             *self.message_action_buttons,
             self.open_draft_button,
+            *self.spam_action_buttons,
             self.search_input,
         )
         for first, second in zip(reading_tab_order, reading_tab_order[1:]):
@@ -193,6 +259,7 @@ class MailboxWindow(QMainWindow):
         toolbar.setMovable(False)
         self.addToolBar(toolbar)
         self.new_action = toolbar.addAction("Write email")
+        toolbar.widgetForAction(self.new_action).setProperty("primary", True)
         self.new_action.setShortcut("Ctrl+N")
         self.new_action.triggered.connect(lambda: self.new_requested.emit())
         self.refresh_action = toolbar.addAction("Refresh")
@@ -232,6 +299,11 @@ class MailboxWindow(QMainWindow):
         )
         self.mark_unread_action = QAction("Mark as unread", self)
         self.mark_unread_action.setEnabled(False)
+        if not self._demo:
+            self.mark_spam_action = QAction("Mark as spam", self)
+            self.mark_not_spam_action = QAction("Mark as not spam", self)
+            self.mark_spam_action.setEnabled(False)
+            self.mark_not_spam_action.setEnabled(False)
         if self._demo:
             self.mark_read_action.triggered.connect(
                 lambda: self.toggle_read_requested.emit()
@@ -265,6 +337,7 @@ class MailboxWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
         actions = (
             self.reply_action,
             self.forward_action,
@@ -286,14 +359,61 @@ class MailboxWindow(QMainWindow):
         )
         self.open_draft_button = self._action_button(self.edit_draft_action)
         buttons = (*self.message_action_buttons, self.open_draft_button)
-        rows = (buttons,) if self._demo else (buttons[:3], buttons[3:])
+        self.spam_action_buttons = (
+            ()
+            if self._demo
+            else (
+                self._action_button(self.mark_spam_action),
+                self._action_button(self.mark_not_spam_action),
+            )
+        )
+        rows = (buttons[:3], buttons[3:])
+        if self.spam_action_buttons:
+            mark_spam, mark_not_spam = self.spam_action_buttons
+            mark_spam.setProperty("spamControl", "flag")
+            mark_not_spam.setProperty("spamControl", "restore")
+            rows += (self.spam_action_buttons,)
         for row in rows:
             row_layout = QHBoxLayout()
+            row_layout.setSpacing(6 if self._demo else 4)
             for button in row:
+                if not self._demo:
+                    button.setProperty("readingAction", True)
+                    button.setMinimumWidth(button.sizeHint().width())
                 row_layout.addWidget(button)
             row_layout.addStretch()
             layout.addLayout(row_layout)
         return panel
+
+    def _sender_controls(self) -> QWidget:
+        panel = QWidget()
+        row = QHBoxLayout(panel)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.sender_line = self._plain_label("")
+        self.sender_line.setProperty("muted", True)
+        self.sender_line.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.whitelist_sender_button = QPushButton("Add sender to whitelist")
+        self.whitelist_sender_button.setProperty("spamControl", "restore")
+        self.whitelist_sender_button.setProperty("readingAction", True)
+        self.whitelist_sender_button.setToolTip(
+            "Add the selected sender address to the local whitelist."
+        )
+        self.whitelist_check = QLabel("✓")
+        self.whitelist_check.setProperty("whitelistCheck", True)
+        self.whitelist_check.setAccessibleName("Sender whitelisted")
+        self.whitelist_check.setToolTip("Sender whitelisted")
+        row.addWidget(self.whitelist_check, alignment=Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.sender_line, 1)
+        row.addWidget(self.whitelist_sender_button, alignment=Qt.AlignmentFlag.AlignTop)
+        return panel
+
+    def set_sender_whitelist_state(self, *, can_add: bool, already_added: bool) -> None:
+        self.whitelist_sender_button.setEnabled(can_add)
+        self.whitelist_sender_button.setVisible(not already_added)
+        self.whitelist_check.setVisible(already_added)
 
     def _show_draft_controls(self, is_draft: bool) -> None:
         self.edit_draft_action.setEnabled(is_draft)
@@ -318,6 +438,7 @@ class MailboxWindow(QMainWindow):
         label.setToolTip(self.search_input.toolTip())
         label.setBuddy(self.search_input)
         self.search_button = QPushButton("Search")
+        self.search_button.setProperty("primary", True)
         self.search_button.clicked.connect(self._request_search)
         self.search_input.returnPressed.connect(self._request_search)
         self.clear_search_button = QPushButton("Clear")
@@ -342,6 +463,7 @@ class MailboxWindow(QMainWindow):
             self.cancel_search_button.clicked.connect(self.cancel_search_requested.emit)
             row.addWidget(self.cancel_search_button)
             self.search_status = self._plain_label("")
+            self.search_status.setProperty("muted", True)
             layout.addWidget(self.search_status)
             self.show_search_status("")
             self.search_button.setEnabled(False)
@@ -370,6 +492,7 @@ class MailboxWindow(QMainWindow):
             "Offline: You can read downloaded mail and edit drafts. "
             "Sending and folder changes require a connection."
         )
+        self.simulation_status.setProperty("muted", True)
         layout.addWidget(label)
         layout.addWidget(self.simulation)
         layout.addWidget(self.simulation_status, 1)
@@ -408,6 +531,10 @@ class MailboxWindow(QMainWindow):
         self.action_status.setText(text)
         self.action_status.setVisible(bool(text))
 
+    def show_spam_status(self, text: str) -> None:
+        self.spam_status.setText(text)
+        self.spam_status.setVisible(bool(text))
+
     def add_connect_action(self) -> QAction:
         action = QAction("Connect to Gmail", self)
         toolbar = self.findChild(QToolBar)
@@ -425,6 +552,8 @@ class MailboxWindow(QMainWindow):
             "Move message (simulated)" if self._demo else "Move messages"
         )
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(9)
         label = self._plain_label(
             "Choose a destination folder. Drafts is not a destination."
             if self._demo
@@ -507,13 +636,18 @@ class MailboxWindow(QMainWindow):
     def _pane(
         title: str, *widgets: QWidget, heading_control: QWidget | None = None
     ) -> QWidget:
-        pane = QWidget()
+        pane = QFrame()
+        pane.setProperty("mailPane", True)
         layout = QVBoxLayout(pane)
+        layout.setContentsMargins(11, 9, 11, 11)
+        layout.setSpacing(8)
         heading = QLabel(title)
         font = heading.font()
+        font.setPointSize(11)
         font.setBold(True)
         heading.setFont(font)
         heading_row = QHBoxLayout()
+        heading_row.setSpacing(6)
         heading_row.addWidget(heading, 1)
         if heading_control is not None:
             heading_row.addWidget(heading_control)
@@ -526,19 +660,32 @@ class MailboxWindow(QMainWindow):
         self,
         folders: tuple[Folder, ...],
         counts: dict[str, tuple[int, int]] | None = None,
+        *,
+        gmail_folders: tuple[Folder, ...] = (),
     ) -> None:
         self.folders.clear()
-        for folder in folders:
-            text = folder.name
-            if counts is not None:
-                total, unread = counts[folder.id]
-                text = f"{folder.name} ({total}; {unread} unread)"
-            if not folder.provider_present:
-                text += " · Cached only"
-            item = QListWidgetItem(text)
-            item.setToolTip(text)
-            item.setData(Qt.ItemDataRole.UserRole, folder.id)
-            self.folders.addItem(item)
+        sections = (("", folders),)
+        if gmail_folders:
+            sections = (("Standard folders", folders), ("Gmail folders", gmail_folders))
+        for heading, entries in sections:
+            if heading:
+                label = QListWidgetItem(heading)
+                label.setFlags(Qt.ItemFlag.NoItemFlags)
+                font = self.folders.font()
+                font.setBold(True)
+                label.setFont(font)
+                self.folders.addItem(label)
+            for folder in entries:
+                text = folder.name
+                if counts is not None:
+                    total, unread = counts[folder.id]
+                    text = f"{folder.name} ({total}; {unread} unread)"
+                if not folder.provider_present:
+                    text += " · Cached only"
+                item = QListWidgetItem(text)
+                item.setToolTip(text)
+                item.setData(Qt.ItemDataRole.UserRole, folder.id)
+                self.folders.addItem(item)
 
     def select_folder(self, folder_id: str) -> None:
         for row in range(self.folders.count()):
@@ -556,6 +703,8 @@ class MailboxWindow(QMainWindow):
         missing_bodies: int = 0,
     ) -> None:
         self.messages.clear()
+        unread_font = self.messages.font()
+        unread_font.setBold(True)
         for message in messages:
             status = "[Read]" if message.is_read else "[Unread]"
             if message.is_draft:
@@ -572,6 +721,9 @@ class MailboxWindow(QMainWindow):
                 ]
             )
             item.setData(0, Qt.ItemDataRole.UserRole, message.id)
+            if not message.is_read and not message.is_draft:
+                item.setFont(0, unread_font)
+                item.setFont(1, unread_font)
             for column in range(3):
                 item.setToolTip(column, item.text(column))
             self.messages.addTopLevelItem(item)
@@ -610,6 +762,12 @@ class MailboxWindow(QMainWindow):
     def show_no_selection(self) -> None:
         self.subject.setText("No message selected")
         self.headers.clear()
+        self.headers.hide()
+        if not self._demo:
+            self.sender_line.clear()
+            self.sender_line.setToolTip("")
+            self.set_sender_whitelist_state(can_add=False, already_added=False)
+        self.spam_indicator.hide()
         self.content_state.setText("Select a message to display its headers and body.")
         self.body.clear()
         self.reply_action.setEnabled(False)
@@ -617,20 +775,38 @@ class MailboxWindow(QMainWindow):
         self._show_draft_controls(False)
 
     def show_message(
-        self, summary: MessageSummary, result: ContentResult | None
+        self,
+        summary: MessageSummary,
+        result: ContentResult | None,
+        *,
+        spam_source: str | None = None,
     ) -> None:
         if isinstance(result, AvailableContent):
             summary = result.headers
         self.subject.setText(summary.subject or "(No subject)")
-        header_lines = [
-            f"From: {summary.sender}\n" f"To: {', '.join(summary.recipients)}"
-        ]
+        sender_line = f"From: {summary.sender}"
+        header_lines = [f"To: {', '.join(summary.recipients)}"]
+        if self._demo:
+            header_lines.insert(0, sender_line)
+        else:
+            self.sender_line.setText(sender_line)
+            self.sender_line.setToolTip(sender_line)
         if summary.cc:
             header_lines.append(f"CC: {', '.join(summary.cc)}")
         if summary.bcc:
             header_lines.append(f"BCC: {', '.join(summary.bcc)}")
         header_lines.append(f"Date: {summary.date.strftime('%d %b %Y, %H:%M %z')}")
         self.headers.setText("\n".join(header_lines))
+        self.headers.show()
+        spam_text = {
+            "manual": "Spam · Marked manually",
+            "model": "Spam · Classified",
+        }.get(spam_source)
+        if spam_text is not None:
+            self.spam_indicator.setText(f"⚑  {spam_text}")
+            self.spam_indicator.show()
+        else:
+            self.spam_indicator.hide()
         can_quote = (
             isinstance(result, AvailableContent)
             and result.completeness == "complete"

@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from .gmail_imap import (
     Access,
+    AppPasswordRequired,
     CredentialStore,
     GmailInbox,
     MailboxOutcomeUnknown,
@@ -66,6 +67,8 @@ MAILBOX_ERRORS = (
 class MailboxResult:
     message: str
     online: bool
+    refreshed: bool = False
+    needs_app_password: bool = False
 
 
 class InboxService:
@@ -79,11 +82,13 @@ class InboxService:
         self._credentials = CredentialStore()
         self._network = ThreadPoolExecutor(max_workers=1, thread_name_prefix="imap")
         self._smtp = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smtp")
+        self._spam = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spam")
         self._storage = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
         self._search = SearchService(path)
         self._repository: InboxCache | None = None
         self._session_access = Access("")
         self._cancelled = Event()
+        self._stop_spam = Event()
 
     def _cache(self) -> InboxCache:
         if self._repository is None:
@@ -93,13 +98,16 @@ class InboxService:
     def snapshot(self) -> Future[InboxSnapshot]:
         return self._storage.submit(lambda: self._cache().snapshot())
 
-    def whitelist(self):
+    def whitelist(self) -> Future[tuple[str, ...]]:
         return self._storage.submit(lambda: self._cache().whitelist())
 
-    def change_whitelist(self, address: str, add: bool):
-        return self._storage.submit(
-            lambda: self._cache().change_whitelist(address, add)
-        )
+    def change_whitelist(self, address: str, add: bool) -> Future[tuple[str, ...]]:
+        def change() -> tuple[str, ...]:
+            cache = self._cache()
+            cache.change_whitelist(address, add)
+            return cache.whitelist()
+
+        return self._storage.submit(change)
 
     def correct_spam(self, message: MessageSummary, spam: bool):
         return self._storage.submit(
@@ -107,6 +115,9 @@ class InboxService:
                 message.gmail_message_id or message.id, spam, "manual"
             )
         )
+
+    def classify_spam(self, progress: Callable[[str], None]) -> Future[str]:
+        return self._spam.submit(self._classify, progress)
 
     def _classify(self, progress: Callable[[str], None]) -> str:
         try:
@@ -117,8 +128,12 @@ class InboxService:
                 return ""
             progress("Classifying downloaded mail locally…")
             for offset in range(0, len(candidates), 16):
+                if self._stop_spam.is_set():
+                    return ""
                 batch = candidates[offset : offset + 16]
-                labels = predict([body for _, body, _ in batch])
+                labels = predict([body for _, body, _ in batch], cancel=self._stop_spam)
+                if self._stop_spam.is_set():
+                    return ""
                 results = [
                     (identity, sender, label)
                     for (identity, _, sender), label in zip(batch, labels)
@@ -361,7 +376,7 @@ class InboxService:
         try:
             return self._credentials.read(access.account)
         except Exception:
-            raise RefreshError(
+            raise AppPasswordRequired(
                 "Could not open Windows Credential Locker. Enter an app password."
             ) from None
 
@@ -371,7 +386,7 @@ class InboxService:
             raise RefreshError("This cache belongs to a different Gmail account.")
         password = self._password_for(access)
         if not password:
-            raise RefreshError("Select Connect and enter a Gmail app password.")
+            raise AppPasswordRequired("Enter a Gmail app password to connect.")
         return password
 
     def _authenticate(self, inbox: GmailInbox, account: str, password: str) -> None:
@@ -455,10 +470,10 @@ class InboxService:
                 if folder.id != folder_id
                 else ""
             )
-            spam_status = self._classify(progress)
             return MailboxResult(
-                f"{missing}{refresh_status}{credential_warning} {spam_status}".strip(),
+                f"{missing}{refresh_status}{credential_warning}",
                 online=True,
+                refreshed=True,
             )
         except MAILBOX_ERRORS as error:
             return self._mailbox_error(error)
@@ -715,6 +730,8 @@ class InboxService:
 
     @staticmethod
     def _mailbox_error(error: Exception, *, action: str = "Refresh") -> MailboxResult:
+        if isinstance(error, AppPasswordRequired):
+            return MailboxResult(str(error), online=False, needs_app_password=True)
         if isinstance(error, MailboxOutcomeUnknown):
             return MailboxResult(str(error), online=False)
         if isinstance(error, MailboxRejected):
@@ -736,9 +753,11 @@ class InboxService:
 
     def close(self) -> None:
         self.cancel()
+        self._stop_spam.set()
         self._search.close()
         self._smtp.shutdown(wait=True)
         self._network.shutdown(wait=True)
+        self._spam.shutdown(wait=True)
         self._storage.submit(self._close_cache).result()
         self._storage.shutdown(wait=True)
 

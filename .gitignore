@@ -11,3 +11,4 @@ results/
 data/
 cache/
 .cache/
+/sigma_mail/spam_model/

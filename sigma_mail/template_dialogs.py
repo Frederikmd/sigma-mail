@@ -24,9 +24,11 @@ class TemplateManagerDialog(QDialog):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setWindowTitle("Manage templates")
-        self.resize(440, 330)
+        self.resize(470, 330)
         self._busy = False
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(9)
         self.templates = QListWidget()
         self.templates.setAccessibleName("Saved templates")
         self.templates.currentItemChanged.connect(self._update_actions)
@@ -60,6 +62,7 @@ class TemplateManagerDialog(QDialog):
         self.templates.clear()
         for template in templates:
             item = QListWidgetItem(template.name)
+            item.setToolTip(template.name)
             item.setData(Qt.ItemDataRole.UserRole, template.id)
             self.templates.addItem(item)
             if template.id == selected:
@@ -102,15 +105,21 @@ class TemplateEditorDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("New template" if create else "Edit template")
-        self.resize(540, 380)
+        self.resize(575, 400)
         self._busy = False
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(9)
         self.form = QWidget()
         fields = QFormLayout(self.form)
         fields.setContentsMargins(0, 0, 0, 0)
+        fields.setHorizontalSpacing(12)
+        fields.setVerticalSpacing(7)
+        fields.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.name_field = QLineEdit(template.name)
         self.subject_field = QLineEdit(template.subject)
         self.body_field = QPlainTextEdit(template.body)
+        self.body_field.document().setDocumentMargin(10)
         self.address_field = QLineEdit(", ".join(template.recipients))
         self.address_field.setPlaceholderText("Optional, comma-separated addresses")
         fields.addRow("&Name", self.name_field)
