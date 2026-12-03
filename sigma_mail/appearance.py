@@ -104,6 +104,7 @@ QSplitter::handle:hover { background: #91a8bf; }
 QLabel[muted="true"] { color: #45596f; }
 QLabel[validationError="true"] { color: #8a241f; }
 QLabel[spamIndicator="true"] { color: #8a241f; font-weight: 600; }
+QLabel[whitelistCheck="true"] { color: #237345; font-weight: 700; }
 
 QPushButton, QToolButton {
     background: #ffffff;
@@ -129,6 +130,17 @@ QPushButton:disabled, QToolButton:disabled {
     border-color: #c3ceda;
     color: #536479;
 }
+QToolButton[spamControl="flag"]:enabled {
+    background: #fff5f1;
+    color: #842b26;
+}
+QToolButton[spamControl="flag"]:enabled:hover { background: #f9e6df; }
+QPushButton[spamControl="restore"]:enabled, QToolButton[spamControl="restore"]:enabled {
+    background: #edf5fc;
+    color: #244e75;
+}
+QPushButton[spamControl="restore"]:enabled:hover,
+QToolButton[spamControl="restore"]:enabled:hover { background: #dbeafb; }
 
 QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget {
     background: #ffffff;
@@ -150,7 +162,14 @@ QLineEdit:focus { padding: 2px 6px; }
 QPushButton:focus, QToolButton:focus { padding: 2px 8px; }
 QPushButton[primary="true"]:focus, QToolButton[primary="true"]:focus,
 QPushButton:default:focus { border-color: #83cfff; }
+QPushButton[readingAction="true"], QToolButton[readingAction="true"] {
+    padding: 3px 4px;
+}
+QPushButton[readingAction="true"]:focus, QToolButton[readingAction="true"]:focus {
+    padding: 2px 3px;
+}
 QListWidget::item, QTreeWidget::item { padding: 7px 6px; }
+QListWidget[folderSidebar="true"]::item { padding: 4px 6px; }
 QListWidget::item:enabled:hover:!selected, QTreeWidget::item:enabled:hover:!selected {
     background: #e3effb;
 }

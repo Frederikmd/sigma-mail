@@ -98,13 +98,16 @@ class InboxService:
     def snapshot(self) -> Future[InboxSnapshot]:
         return self._storage.submit(lambda: self._cache().snapshot())
 
-    def whitelist(self):
+    def whitelist(self) -> Future[tuple[str, ...]]:
         return self._storage.submit(lambda: self._cache().whitelist())
 
-    def change_whitelist(self, address: str, add: bool):
-        return self._storage.submit(
-            lambda: self._cache().change_whitelist(address, add)
-        )
+    def change_whitelist(self, address: str, add: bool) -> Future[tuple[str, ...]]:
+        def change() -> tuple[str, ...]:
+            cache = self._cache()
+            cache.change_whitelist(address, add)
+            return cache.whitelist()
+
+        return self._storage.submit(change)
 
     def correct_spam(self, message: MessageSummary, spam: bool):
         return self._storage.submit(

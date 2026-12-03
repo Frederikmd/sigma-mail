@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QLineEdit,
-    QInputDialog,
     QToolBar,
 )
 
@@ -35,6 +34,7 @@ from .models import (
 from .template_controller import TemplateController
 from .search_worker import SearchOutcome
 from .validation import parse_recipients, recipient_keys
+from .whitelist_dialog import WhitelistDialog
 from .widgets import MailboxWindow
 
 
@@ -48,6 +48,7 @@ class InboxController(QObject):
     classification_ready = pyqtSignal(object)
     search_ready = pyqtSignal(int, object)
     spam_ready = pyqtSignal(object)
+    whitelist_ready = pyqtSignal(object)
     _inbox = Folder("inbox", "Inbox")
 
     def __init__(self, service: InboxService, window: MailboxWindow) -> None:
@@ -72,6 +73,10 @@ class InboxController(QObject):
         self._prompt_after_load = False
         self._classifying = False
         self._classify_again = False
+        self._whitelist_addresses: tuple[str, ...] | None = None
+        self._whitelist_dialog: WhitelistDialog | None = None
+        self._whitelist_busy = False
+        self._whitelist_change: tuple[str, bool] | None = None
         self._search_request = 0
         self._search_running = False
         self._search_view: tuple[str, SearchOutcome] | None = None
@@ -84,13 +89,12 @@ class InboxController(QObject):
         toolbar = window.findChild(QToolBar)
         toolbar.addAction("Sender whitelist").triggered.connect(self.manage_whitelist)
         window.whitelist_sender_button.clicked.connect(self.whitelist_selected_sender)
-        toolbar.addAction("Mark as spam").triggered.connect(
-            lambda: self.correct_spam(True)
-        )
-        toolbar.addAction("Mark as not spam").triggered.connect(
-            lambda: self.correct_spam(False)
-        )
+        window.mark_spam_action.triggered.connect(lambda: self.correct_spam(True))
+        window.mark_not_spam_action.triggered.connect(lambda: self.correct_spam(False))
         self.spam_ready.connect(self._spam_finished, Qt.ConnectionType.QueuedConnection)
+        self.whitelist_ready.connect(
+            self._whitelist_finished, Qt.ConnectionType.QueuedConnection
+        )
         self._connect.setEnabled(False)
         self._connect.triggered.connect(self.connect_account)
         window.refresh_action.triggered.connect(self.refresh)
@@ -123,75 +127,158 @@ class InboxController(QObject):
         self.classification_ready.connect(self._classification_finished, queued)
         self.search_ready.connect(self._search_finished, queued)
         self._update_folder_actions()
+        self._load_whitelist()
 
     def start(self) -> None:
         self._service.snapshot().add_done_callback(self.snapshot_ready.emit)
 
     def correct_spam(self, spam: bool) -> None:
+        for message in self._selected_incoming_messages():
+            self._service.correct_spam(message, spam).add_done_callback(
+                self.spam_ready.emit
+            )
+
+    def _selected_incoming_messages(self) -> tuple[MessageSummary, ...]:
+        if self._closing:
+            return ()
+        if self._search_view is None and self._folder_id == "sent":
+            return ()
+        local_sent = self._search_view[1].local_sent_ids if self._search_view else ()
+        selected = []
         for message_id in self._selected_ids():
-            message = self._messages[message_id]
-            if not message.is_draft and self._folder_id != "sent":
-                self._service.correct_spam(message, spam).add_done_callback(
-                    self.spam_ready.emit
-                )
+            message = self._messages.get(message_id)
+            if (
+                message is not None
+                and not message.is_draft
+                and message_id not in local_sent
+            ):
+                selected.append(message)
+        return tuple(selected)
 
     def _spam_finished(self, future) -> None:
         if self._closing:
             return
         try:
-            result = future.result()
+            future.result()
         except Exception:
             self._window.show_action_status("Could not update local spam settings.")
-            return
-        if isinstance(result, tuple):
-            choices = ("Add address", *result)
-            selected, ok = QInputDialog.getItem(
-                self._window,
-                "Sender whitelist",
-                "Choose an address to remove, or add an address",
-                choices,
-                editable=False,
-            )
-            if not ok:
-                return
-            if selected == "Add address":
-                selected, ok = QInputDialog.getText(
-                    self._window, "Add sender", "Sender email address"
-                )
-                if not ok:
-                    return
-                future = self._service.change_whitelist(selected, True)
-            else:
-                future = self._service.change_whitelist(selected, False)
-            future.add_done_callback(self.spam_ready.emit)
             return
         self._window.show_action_status("Local spam settings saved.")
         self.start()
 
     def manage_whitelist(self) -> None:
-        self._service.whitelist().add_done_callback(self.spam_ready.emit)
+        if self._closing or self._whitelist_dialog is not None:
+            return
+        dialog = WhitelistDialog(self._window)
+        self._whitelist_dialog = dialog
+        dialog.add_requested.connect(
+            lambda address: self._change_whitelist(address, True)
+        )
+        dialog.remove_requested.connect(
+            lambda address: self._change_whitelist(address, False)
+        )
+        dialog.finished.connect(self._whitelist_closed)
+        dialog.show_addresses(self._whitelist_addresses)
+        if self._whitelist_addresses is None and not self._whitelist_busy:
+            self._load_whitelist()
+        self._update_whitelist_controls()
+        dialog.open()
 
-    def _selected_spam_sender(self) -> str | None:
-        if self._closing or self._search_view is not None or self._folder_id != "spam":
+    def _whitelist_closed(self) -> None:
+        dialog = self._whitelist_dialog
+        self._whitelist_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def _load_whitelist(self) -> None:
+        self._whitelist_busy = True
+        self._service.whitelist().add_done_callback(self.whitelist_ready.emit)
+
+    def _selected_sender(self) -> str | None:
+        if len(self._selected_ids()) != 1:
             return None
-        selected = self._selected_ids()
-        if len(selected) != 1:
-            return None
-        message = self._messages.get(selected[0])
-        if message is None:
+        messages = self._selected_incoming_messages()
+        if len(messages) != 1:
             return None
         try:
-            addresses = recipient_keys(message.sender)
+            addresses = recipient_keys(messages[0].sender)
         except ValueError:
             return None
         return addresses[0] if len(addresses) == 1 else None
 
     def whitelist_selected_sender(self) -> None:
-        address = self._selected_spam_sender()
+        address = self._selected_sender()
         if address is not None:
-            self._service.change_whitelist(address, True).add_done_callback(
-                self.spam_ready.emit
-            )
+            self._change_whitelist(address, True)
+
+    def _update_whitelist_controls(self) -> None:
+        address = self._selected_sender()
+        loaded = self._whitelist_addresses is not None
+        already_added = address in (self._whitelist_addresses or ())
+        self._window.set_sender_whitelist_state(
+            can_add=address is not None
+            and loaded
+            and not already_added
+            and not self._whitelist_busy,
+            already_added=already_added,
+        )
+        if self._whitelist_dialog is not None:
+            self._whitelist_dialog.set_busy(self._whitelist_busy, loaded=loaded)
+
+    def _show_whitelist_feedback(self, message: str) -> None:
+        self._window.show_action_status(message)
+        if self._whitelist_dialog is not None:
+            self._whitelist_dialog.status.setText(message)
+
+    def _change_whitelist(self, value: str, add: bool) -> None:
+        if self._closing or self._whitelist_busy or self._whitelist_addresses is None:
+            return
+        try:
+            addresses = recipient_keys(value)
+        except ValueError as error:
+            self._show_whitelist_feedback(str(error))
+            return
+        if len(addresses) != 1:
+            self._show_whitelist_feedback("Enter one complete email address.")
+            return
+        address = addresses[0]
+        if add and address in self._whitelist_addresses:
+            self._show_whitelist_feedback(f"{address} is already whitelisted.")
+            return
+        self._whitelist_busy = True
+        self._whitelist_change = (address, add)
+        self._update_whitelist_controls()
+        self._service.change_whitelist(address, add).add_done_callback(
+            self.whitelist_ready.emit
+        )
+
+    def _whitelist_finished(self, future: Future[tuple[str, ...]]) -> None:
+        self._whitelist_busy = False
+        change = self._whitelist_change
+        self._whitelist_change = None
+        if self._closing:
+            return
+        try:
+            self._whitelist_addresses = future.result()
+        except Exception:
+            action = "update" if change is not None else "load"
+            self._show_whitelist_feedback(f"Could not {action} the sender whitelist.")
+        else:
+            dialog = self._whitelist_dialog
+            if dialog is not None:
+                dialog.show_addresses(self._whitelist_addresses)
+            if change is not None:
+                address, add = change
+                if add and dialog is not None:
+                    dialog.address_field.clear()
+                message = (
+                    f"Added {address} to the sender whitelist."
+                    if add
+                    else f"Removed {address} from the sender whitelist."
+                )
+                self._show_whitelist_feedback(message)
+                self.start()
+        self._update_whitelist_controls()
 
     def connect_account(self) -> None:
         if self._refreshing or self._closing:
@@ -542,22 +629,28 @@ class InboxController(QObject):
             QTimer.singleShot(0, self._prompt_for_app_password)
 
     def _render_folders(self) -> None:
-        folders = (
+        standard_folders = (
             self._inbox,
             Folder("drafts", "Drafts", role="drafts"),
             Folder("sent", "Sent (local)", role="sent"),
             Folder("spam", "Spam (local)"),
-            *(folder for folder in self._snapshot.folders if folder.role != "sent"),
+            *(folder for folder in self._snapshot.folders if folder.role == "junk"),
+            *(folder for folder in self._snapshot.folders if folder.role == "trash"),
+        )
+        gmail_folders = tuple(
+            folder for folder in self._snapshot.folders if folder.role == "mail"
         )
         counts = {}
-        for folder in folders:
+        for folder in (*standard_folders, *gmail_folders):
             messages = self._folder_messages(folder.id)
             counts[folder.id] = (
                 len(messages),
                 sum(not mail.is_read for mail in messages),
             )
         with QSignalBlocker(self._window.folders):
-            self._window.show_folders(folders, counts)
+            self._window.show_folders(
+                standard_folders, counts, gmail_folders=gmail_folders
+            )
             self._window.select_folder(self._folder_id)
         self._render_messages(keep_selection=True)
 
@@ -629,9 +722,10 @@ class InboxController(QObject):
         self._selected_draft = None
         self._selected_content = None
         items = self._window.messages.selectedItems()
-        self._window.whitelist_sender_button.setVisible(
-            self._selected_spam_sender() is not None
-        )
+        can_correct_spam = bool(self._selected_incoming_messages())
+        self._window.mark_spam_action.setEnabled(can_correct_spam)
+        self._window.mark_not_spam_action.setEnabled(can_correct_spam)
+        self._update_whitelist_controls()
         self._update_folder_actions()
         if not items or self._closing:
             self._window.show_no_selection()
