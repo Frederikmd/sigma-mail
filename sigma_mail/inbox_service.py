@@ -61,6 +61,7 @@ MAILBOX_ERRORS = (
     ValueError,
     LookupError,
 )
+SENT_DOWNLOAD_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -374,10 +375,15 @@ class InboxService:
         return self._storage.submit(read)
 
     def refresh(
-        self, access: Access, progress: Callable[[str], None], folder_id: str = "inbox"
+        self,
+        access: Access,
+        progress: Callable[[str], None],
+        folder_id: str = "inbox",
+        *,
+        include_sent: bool = False,
     ) -> Future[MailboxResult]:
         self._cancelled.clear()
-        return self._network.submit(self._refresh, access, progress, folder_id)
+        return self._network.submit(self._refresh, access, progress, folder_id, include_sent)
 
     def _password_for(self, access: Access) -> str:
         if access.password:
@@ -427,6 +433,10 @@ class InboxService:
         if self._cancelled.is_set():
             raise RefreshError("Refresh cancelled.")
         scan = inbox.scan(folder.id)
+        observed_uids = None
+        if folder.role == "sent":
+            observed_uids = scan.uids
+            scan = replace(scan, uids=scan.uids[:SENT_DOWNLOAD_LIMIT])
         self._storage.submit(lambda: self._cache().begin_scan(account)).result()
         total = len(scan.uids)
         progress(f"Downloading {folder.name} ({total} messages)…")
@@ -442,12 +452,18 @@ class InboxService:
         if downloaded != total:
             raise RefreshError(f"Gmail did not return every message in {folder.name}.")
         self._storage.submit(
-            lambda: self._cache().finish_scan(scan.uid_validity, folder.id)
+            lambda: self._cache().finish_scan(
+                scan.uid_validity, folder.id, observed_uids=observed_uids
+            )
         ).result()
         return downloaded
 
     def _refresh(
-        self, access: Access, progress: Callable[[str], None], folder_id: str
+        self,
+        access: Access,
+        progress: Callable[[str], None],
+        folder_id: str,
+        include_sent: bool,
     ) -> MailboxResult:
         try:
             password = self._profile_password(access)
@@ -477,8 +493,10 @@ class InboxService:
                         refresh_status += (
                             " Gmail did not identify a single Spam mailbox."
                         )
-                    self._check_connected_work()
-                    refresh_status += self._refresh_sent(inbox, folders)
+                if (folder.id == "inbox" or include_sent) and folder.role != "sent":
+                    refresh_status += self._refresh_sent(
+                        inbox, access.account, folders, progress
+                    )
                 self._check_connected_work()
                 credential_warning = ""
                 if access.remember and access.password:
@@ -501,18 +519,19 @@ class InboxService:
         except MAILBOX_ERRORS as error:
             return self._mailbox_error(error)
 
-    def _refresh_sent(self, inbox: GmailInbox, folders: tuple[Folder, ...]) -> str:
-        try:
-            attempts = self._storage.submit(
-                lambda: self._cache().unreconciled_sent()
-            ).result()
-            if not attempts:
-                return ""
-            confirmed = self._reconcile_sent(inbox, folders, attempts)
-        except MAILBOX_ERRORS:
-            return " Gmail Sent check failed; accepted submissions are unchanged."
-        pending = len(attempts) - confirmed
-        return f" Gmail Sent: {confirmed} confirmed, {pending} awaiting confirmation."
+    def _refresh_sent(
+        self,
+        inbox: GmailInbox,
+        account: str,
+        folders: tuple[Folder, ...],
+        progress: Callable[[str], None],
+    ) -> str:
+        sent = [folder for folder in folders if folder.role == "sent"]
+        if len(sent) != 1:
+            return " Gmail did not identify a single Sent mailbox."
+        downloaded = self._download(inbox, account, sent[0], progress)
+        noun = "message" if downloaded == 1 else "messages"
+        return f" Downloaded {downloaded} {noun} from Gmail Sent."
 
     def create_folder(self, account: str, name: str) -> Future[MailboxResult]:
         return self._network.submit(self._create_folder, Access(account), name)

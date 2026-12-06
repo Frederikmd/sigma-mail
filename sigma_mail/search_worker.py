@@ -59,8 +59,9 @@ def search_cache(path: Path, query: str, advanced: bool) -> SearchOutcome:
         }
         if matches(fields):
             previous = found.get(identity)
-            if previous is None or (
+            if previous is None or record.local_sent or (
                 message.provider_present and not previous.provider_present
+                and previous.id not in local_sent
             ):
                 found[identity] = message
             if record.local_sent:

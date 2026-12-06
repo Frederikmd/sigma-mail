@@ -486,7 +486,7 @@ class MailboxWindow(QMainWindow):
         return panel
 
     def show_search_status(self, message: str, *, running: bool = False) -> None:
-        scope = "Search covers cached Gmail mail and Local Sent. Body search uses downloaded text."
+        scope = "Search covers cached mail, including Sent. Body search uses downloaded text."
         self.search_status.setText(f"{message} {scope}" if message else scope)
         self.cancel_search_button.setEnabled(running)
 
@@ -723,9 +723,8 @@ class MailboxWindow(QMainWindow):
     ) -> None:
         self.folders.clear()
         hints = {
-            "sent": "Messages submitted from Σ Mail and accepted by Gmail.",
+            "sent": "Downloaded Gmail Sent mail and submissions made through Σ Mail.",
             "spam": "Mail marked as Spam in Σ Mail.",
-            "recovered": "Mail marked Not spam in Σ Mail that is still in Gmail Spam.",
             "review": "Downloaded mail without a spam decision.",
         }
         sections = (("", folders),)

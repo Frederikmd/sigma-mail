@@ -75,7 +75,7 @@ class SpamViewChecks(unittest.TestCase):
             for item in (window.folders.item(row) for row in range(window.folders.count()))
         }
 
-    def test_one_spam_view_deduplicates_both_sources_and_keeps_recovered_mail(self):
+    def test_inbox_and_spam_use_local_decisions_from_both_sources(self):
         with closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service:
             result = self.refresh(service)
             self.assertIn("Downloaded 3 messages from Gmail Spam.", result.message)
@@ -88,14 +88,15 @@ class SpamViewChecks(unittest.TestCase):
         service, window, controller = self.offline_mailbox()
         names = self.folders(window)
         self.assertEqual(names["spam"], "Spam (2; 2 unread)")
-        self.assertEqual(names["recovered"], "Recovered mail (1; 1 unread)")
+        self.assertEqual(names["inbox"], "Inbox (2; 2 unread)")
         self.assertNotIn("review", names)
         self.assertNotIn(self.junk.id, names)
+        self.assertNotIn("recovered", names)
         spam = controller._folder_messages("spam")
         self.assertEqual({mail.id for mail in spam}, {"1:1", f"{self.junk.id}:2:4"})
-        self.assertEqual([mail.id for mail in controller._folder_messages("inbox")], ["1:2"])
-        (recovered,) = controller._folder_messages("recovered")
-        self.assertEqual(recovered.id, f"{self.junk.id}:2:3")
+        inbox = {mail.id: mail for mail in controller._folder_messages("inbox")}
+        self.assertEqual(set(inbox), {"1:2", f"{self.junk.id}:2:3"})
+        recovered = inbox[f"{self.junk.id}:2:3"]
         content = service.read_body(recovered.id).result(5)
         controller._show_received_message(recovered, content)
         self.assertEqual(window.body.toPlainText(), "Ham from Gmail Spam")
@@ -104,23 +105,27 @@ class SpamViewChecks(unittest.TestCase):
         controller._online = True
         controller._network_info = None
         controller._account = self.access.account
-        controller._select_folder("recovered")
-        window.messages.topLevelItem(0).setSelected(True)
+        controller._select_folder("inbox")
+        window.restore_message_selection({recovered.id})
         self.assertEqual(controller._mutable_selection(), ((self.junk, (recovered,)),))
 
     def test_manual_not_spam_overrides_model_and_survives_refresh_and_restart(self):
-        moved = self.batches[self.junk.id][1][1].summary
+        junk_copy = self.batches[self.junk.id][1][1]
+        moved = junk_copy.summary
+        inbox_copy = replace(moved, id="1:6")
         with closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service:
             self.refresh(service)
             with patch("sigma_mail.inbox_service.predict", return_value=[True] * 4):
                 service.classify_spam(lambda _: None).result(5)
             service.correct_spam(moved, False).result(5)
+            self.batches[self.junk.id].remove((4, junk_copy))
+            self.batches["inbox"].append((6, replace(junk_copy, summary=inbox_copy)))
             self.refresh(service)
         with closing(InboxCache(self.path)) as cache:
             cache.save_model_results([("104", "sender@example.org", True)])
         _, _, controller = self.offline_mailbox()
-        self.assertIn(moved, controller._folder_messages("recovered"))
-        self.assertNotIn(moved, controller._folder_messages("spam"))
+        self.assertEqual(controller._folder_messages("inbox"), (inbox_copy,))
+        self.assertNotIn("104", {mail.gmail_message_id for mail in controller._folder_messages("spam")})
         self.gmail.move.assert_not_called()
 
     def test_unavailable_or_incomplete_model_leaves_messages_in_needs_review(self):
@@ -134,7 +139,17 @@ class SpamViewChecks(unittest.TestCase):
         service, window, controller = self.offline_mailbox()
         self.assertEqual(self.folders(window)["review"], "Needs review (4; 4 unread)")
         self.assertEqual(controller._folder_messages("spam"), ())
-        self.assertEqual(controller._folder_messages("recovered"), ())
-        self.assertEqual(len(controller._folder_messages("inbox")), 2)
+        self.assertEqual(controller._folder_messages("inbox"), ())
         content = service.read_body(f"{self.junk.id}:2:3").result(5)
         self.assertEqual(content.text, "Ham from Gmail Spam")
+
+    def test_existing_recovered_cache_routes_to_inbox_without_resync(self):
+        with closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service:
+            self.refresh(service)
+        with closing(InboxCache(self.path)) as cache:
+            cache.save_folders((replace(self.junk, name="Gmail Spam to review"),))
+            cache.store_classification("103", False, "whitelist")
+        _, window, controller = self.offline_mailbox()
+        (message,) = controller._folder_messages("inbox")
+        self.assertEqual(message.id, f"{self.junk.id}:2:3")
+        self.assertNotIn("recovered", self.folders(window))

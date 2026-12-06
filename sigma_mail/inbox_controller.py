@@ -155,10 +155,12 @@ class InboxController(QObject):
         selected = []
         for message_id in self._selected_ids():
             message = self._messages.get(message_id)
+            source = self._mail_folder(remote_folder_id(message_id))
             if (
                 message is not None
                 and not message.is_draft
                 and message_id not in local_sent
+                and (source is None or source.role != "sent")
             ):
                 selected.append(message)
         return tuple(selected)
@@ -411,7 +413,7 @@ class InboxController(QObject):
     def refresh(self) -> None:
         if self._account and not self._manually_disconnected:
             folder = self._mail_folder(self._folder_id) or self._inbox
-            self._start_refresh(Access(self._account), folder.id)
+            self._start_refresh(Access(self._account), folder.id, include_sent=True)
 
     def _start_refresh(
         self,
@@ -419,13 +421,16 @@ class InboxController(QObject):
         folder_id: str = "inbox",
         *,
         try_saved_sign_in: bool = False,
+        include_sent: bool = False,
     ) -> None:
         if self._refreshing or self._closing or self._account_action:
             return
         self._manually_disconnected = False
         self._try_saved_sign_in = try_saved_sign_in
         self._begin_operation("Connecting to Gmail…")
-        future = self._service.refresh(access, self.progress.emit, folder_id)
+        future = self._service.refresh(
+            access, self.progress.emit, folder_id, include_sent=include_sent
+        )
         future.add_done_callback(self.refresh_ready.emit)
 
     def _begin_operation(self, status: str) -> None:
@@ -725,21 +730,14 @@ class InboxController(QObject):
             QTimer.singleShot(0, self._prompt_for_app_password)
 
     def _render_folders(self) -> None:
-        recovered = Folder("recovered", "Recovered mail")
         needs_review = Folder("review", "Needs review")
-        review_folders = tuple(
-            folder
-            for folder in (recovered, needs_review)
-            if self._folder_messages(folder.id)
-        )
-        if self._folder_id in (recovered.id, needs_review.id) and not any(
-            folder.id == self._folder_id for folder in review_folders
-        ):
+        review_folders = (needs_review,) if self._folder_messages(needs_review.id) else ()
+        if self._folder_id == needs_review.id and not review_folders:
             self._folder_id = self._inbox.id
         standard_folders = (
             self._inbox,
             Folder("drafts", "Drafts", role="drafts"),
-            Folder("sent", "Local Sent", role="sent"),
+            Folder("sent", "Sent", role="sent"),
             Folder("spam", "Spam"),
             *review_folders,
             *(folder for folder in self._snapshot.folders if folder.role == "trash"),
@@ -778,7 +776,7 @@ class InboxController(QObject):
 
     def _folder_messages(self, folder_id: str) -> tuple[MessageSummary, ...]:
         folder = self._mail_folder(folder_id)
-        if folder_id in ("inbox", "spam", "recovered", "review"):
+        if folder_id in ("inbox", "spam", "review"):
             incoming = self._snapshot.incoming_messages(online=self._online)
             classified = self._snapshot.classified_ids
             spam = self._snapshot.spam_ids
@@ -786,23 +784,13 @@ class InboxController(QObject):
                 return tuple(mail for mail in incoming if mail.id in spam)
             if folder_id == "review":
                 return tuple(mail for mail in incoming if mail.id not in classified)
-            if folder_id == "inbox":
-                return tuple(
-                    mail
-                    for mail in incoming
-                    if mail.id not in spam and remote_folder_id(mail.id) == "inbox"
-                )
             return tuple(
-                mail
-                for mail in incoming
-                if mail.id in classified
-                and mail.id not in spam
-                and remote_folder_id(mail.id) != "inbox"
+                mail for mail in incoming if mail.id in classified and mail.id not in spam
             )
         if folder_id == "drafts":
             return self._snapshot.drafts
         if folder_id == "sent":
-            return self._snapshot.sent
+            return self._snapshot.sent_messages(online=self._online)
         messages = self._snapshot.folder_messages.get(folder_id, ())
         if self._online and folder is not None and folder.provider_present:
             return tuple(message for message in messages if message.provider_present)
@@ -851,7 +839,7 @@ class InboxController(QObject):
             return
         self._show_received_message(message, None)
         local_sent = (
-            self._folder_id == "sent"
+            any(mail.id == message_id for mail in self._snapshot.sent)
             if self._search_view is None
             else message_id in self._search_view[1].local_sent_ids
         )
