@@ -1002,6 +1002,7 @@ class InboxController(QObject):
         self._templates.attach_composer(window)
         self._editors[draft.id] = editor
         editor.saved.connect(self.start)
+        editor.submitted.connect(self._window.show_action_status)
         editor.close_aborted.connect(lambda: self._abort_waiting_for_editor(draft.id))
         window.closed.connect(lambda: self._editor_closed(draft.id))
         window.show()
