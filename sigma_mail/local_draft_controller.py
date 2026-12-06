@@ -27,6 +27,7 @@ class LocalDraftController(QObject):
         *,
         saved: bool,
         blocked: bool = False,
+        online: bool = True,
     ) -> None:
         super().__init__(window)
         self._service = service
@@ -36,6 +37,8 @@ class LocalDraftController(QObject):
         self._saving = False
         self._sending = False
         self._blocked = blocked
+        self._online = online
+        self._discard_on_close = False
         self.close_pending = False
 
         window.load_draft(draft)
@@ -115,12 +118,15 @@ class LocalDraftController(QObject):
         enabled = not (self._saving or self._sending or self._blocked)
         self.window.save_button.setEnabled(enabled)
         self.window.set_send_available(
-            enabled, "Submit this message through Gmail SMTP."
+            enabled and self._online,
+            "Submit this message through Gmail SMTP."
+            if self._online
+            else "Connect to Gmail before sending.",
         )
         self.window.set_fields_read_only(self._sending or self._blocked)
 
     def send(self) -> None:
-        if self._saving or self._sending or self._blocked:
+        if self._saving or self._sending or self._blocked or not self._online:
             return
         draft = self.window.current_draft(self._baseline)
         self.window.clear_field_errors()
@@ -180,7 +186,18 @@ class LocalDraftController(QObject):
         else:
             self.close_aborted.emit()
 
+    def set_online(self, online: bool) -> None:
+        self._online = online
+        self._update_controls()
+
+    def discard_for_account_removal(self) -> None:
+        self._discard_on_close = True
+        self.window.close()
+
     def request_close(self, event: QCloseEvent) -> None:
+        if self._discard_on_close:
+            event.accept()
+            return
         if self._saving or self._sending:
             self.close_pending = True
             event.ignore()

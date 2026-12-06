@@ -203,6 +203,23 @@ class InboxCache:
         row = self._db.execute("SELECT account FROM profile WHERE id = 1").fetchone()
         return row[0] if row else ""
 
+    def remove_account(self, account: str) -> None:
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if not account or self.account != account:
+                raise ValueError("The local account has changed.")
+            self._db.execute("DELETE FROM submissions")
+            self._db.execute("DELETE FROM drafts")
+            self._db.execute("DELETE FROM templates")
+            self._db.execute("DELETE FROM sender_whitelist")
+            self._db.execute("DELETE FROM spam_labels")
+            self._db.execute("DELETE FROM inbox_trash_moves")
+            self._db.execute("DELETE FROM folder_messages")
+            self._db.execute("DELETE FROM gmail_folders")
+            self._db.execute("DELETE FROM inbox")
+            self._db.execute("DELETE FROM scan_uids")
+            self._db.execute("DELETE FROM profile WHERE account = ?", (account,))
+
     def begin_scan(self, account: str) -> None:
         with self._db:
             self._db.execute("INSERT OR IGNORE INTO profile VALUES (1, ?)", (account,))

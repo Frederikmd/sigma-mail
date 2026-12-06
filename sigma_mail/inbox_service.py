@@ -84,6 +84,7 @@ class InboxService:
         self._smtp = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smtp")
         self._spam = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spam")
         self._storage = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
+        self._account_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="account")
         self._search = SearchService(path)
         self._repository: InboxCache | None = None
         self._session_access = Access("")
@@ -234,6 +235,8 @@ class InboxService:
         saved = None
         attempt_id = str(uuid4())
         try:
+            if self._cancelled.is_set():
+                return SendResult(error="Reconnect to Gmail before sending.")
             account = self._storage.submit(lambda: self._cache().account).result()
             if not account:
                 return SendResult(
@@ -257,14 +260,21 @@ class InboxService:
                     error="Select Connect to Gmail and enter an app password.",
                     saved_draft=saved,
                 )
+            if self._cancelled.is_set():
+                return SendResult(error="Disconnected from Gmail.", saved_draft=saved)
             with gmail_session(account, password) as session:
+                if self._cancelled.is_set():
+                    return SendResult(error="Disconnected from Gmail.", saved_draft=saved)
                 self._storage.submit(
                     lambda: self._cache().begin_submission(
                         attempt_id, draft, message_id
                     )
                 ).result()
                 try:
-                    outcome = submit(session, account, addresses, data)
+                    if self._cancelled.is_set():
+                        outcome = Submission("failed", "Disconnected before submission.")
+                    else:
+                        outcome = submit(session, account, addresses, data)
                 except Exception:
                     outcome = Submission("uncertain", UNCERTAIN_MESSAGE)
         except SubmissionBlocked as error:
@@ -309,6 +319,8 @@ class InboxService:
     def _reconcile_after_send(
         self, account: str, password: str, attempt_id: str, message_id: str
     ) -> None:
+        if self._cancelled.is_set():
+            return
         try:
             with self._connect() as inbox:
                 inbox.authenticate(account, password)
@@ -381,20 +393,28 @@ class InboxService:
             ) from None
 
     def _profile_password(self, access: Access) -> str:
+        self._check_connected_work()
         account = self._storage.submit(lambda: self._cache().account).result()
         if account and account != access.account:
             raise RefreshError("This cache belongs to a different Gmail account.")
         password = self._password_for(access)
         if not password:
             raise AppPasswordRequired("Enter a Gmail app password to connect.")
+        self._check_connected_work()
         return password
 
+    def _check_connected_work(self) -> None:
+        if self._cancelled.is_set():
+            raise RefreshError("Gmail operation stopped.")
+
     def _authenticate(self, inbox: GmailInbox, account: str, password: str) -> None:
+        self._check_connected_work()
         try:
             inbox.authenticate(account, password)
         except RefreshError:
             self._session_access = Access("")
             raise
+        self._check_connected_work()
         self._session_access = Access(account, password)
 
     def _download(
@@ -451,14 +471,15 @@ class InboxService:
                         downloaded = self._download(
                             inbox, access.account, junk[0], progress
                         )
-                        refresh_status += (
-                            f" Gmail Spam refreshed. {downloaded} current messages."
-                        )
+                        noun = "message" if downloaded == 1 else "messages"
+                        refresh_status += f" Downloaded {downloaded} {noun} from Gmail Spam."
                     else:
                         refresh_status += (
                             " Gmail did not identify a single Spam mailbox."
                         )
+                    self._check_connected_work()
                     refresh_status += self._refresh_sent(inbox, folders)
+                self._check_connected_work()
                 credential_warning = ""
                 if access.remember and access.password:
                     try:
@@ -532,7 +553,6 @@ class InboxService:
         destination: Folder | None,
         progress: Callable[[str], None],
     ) -> Future[MailboxResult]:
-        self._cancelled.clear()
         access = Access(account)
         return self._network.submit(
             self._mutate_sources,
@@ -753,8 +773,48 @@ class InboxService:
     def cancel(self) -> None:
         self._cancelled.set()
 
+    def disconnect(self) -> Future[None]:
+        self.cancel()
+        return self._account_worker.submit(self._finish_disconnect)
+
+    def _finish_disconnect(self) -> None:
+        # A submission can wait for IMAP readback. Let SMTP drain first.
+        self._smtp.submit(lambda: None).result()
+        self._network.submit(lambda: None).result()
+        self._session_access = Access("")
+
+    def remove_account(self, account: str) -> Future[StorageFailure | None]:
+        self.cancel()
+        self._stop_spam.set()
+        self._search.cancel()
+        return self._account_worker.submit(self._remove_account, account)
+
+    def _remove_account(self, account: str) -> StorageFailure | None:
+        try:
+            self._finish_disconnect()
+            self._search.wait_for_idle()
+            self._spam.submit(lambda: None).result()
+            try:
+                owner = self._storage.submit(lambda: self._cache().account).result()
+            except (OSError, sqlite3.Error):
+                return StorageFailure("Could not open the local account data.")
+            if not account or owner != account:
+                return StorageFailure("The local account has changed.")
+            try:
+                self._credentials.remove(account)
+            except Exception:
+                return StorageFailure("Could not remove the saved password from Windows Credential Locker.")
+            try:
+                self._storage.submit(lambda: self._cache().remove_account(account)).result()
+            except (OSError, sqlite3.Error, ValueError):
+                return StorageFailure("The saved password was removed. Local data could not be removed. Try again.")
+            return None
+        finally:
+            self._stop_spam.clear()
+
     def close(self) -> None:
         self.cancel()
+        self._account_worker.shutdown(wait=True)
         self._stop_spam.set()
         self._search.close()
         self._smtp.shutdown(wait=True)

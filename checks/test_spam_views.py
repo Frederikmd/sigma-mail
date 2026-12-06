@@ -1,0 +1,140 @@
+import os
+import unittest
+from contextlib import closing, nullcontext
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication
+
+from sigma_mail.gmail_imap import Access, InboxScan
+from sigma_mail.inbox_cache import CachedMessage, InboxCache
+from sigma_mail.inbox_controller import InboxController
+from sigma_mail.inbox_service import InboxService
+from sigma_mail.models import Folder, MessageSummary
+from sigma_mail.spam_filter import SpamUnavailable
+from sigma_mail.widgets import MailboxWindow
+
+
+class SpamViewChecks(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.path = directory / "mail.sqlite3"
+        self.access = Access("owner@example.org", "fixture")
+        self.junk = Folder("gmail:[Gmail]/Spam", "Gmail Spam", role="junk")
+        inbox_spam = self.message("1:1", "101", "Spam from Inbox")
+        junk_spam = self.message(f"{self.junk.id}:2:4", "104", "Spam from Gmail Spam")
+        self.batches = {
+            "inbox": [
+                (1, inbox_spam),
+                (2, self.message("1:2", "102", "Ham from Inbox")),
+            ],
+            self.junk.id: [
+                (3, self.message(f"{self.junk.id}:2:3", "103", "Ham from Gmail Spam")),
+                (4, junk_spam),
+                (5, replace(inbox_spam, summary=replace(inbox_spam.summary, id=f"{self.junk.id}:2:5"))),
+            ],
+        }
+        self.gmail = Mock()
+        self.gmail.list_folders.return_value = (self.junk,)
+        self.gmail.scan.side_effect = lambda folder: InboxScan(
+            1 if folder == "inbox" else 2, tuple(uid for uid, _ in self.batches[folder]), folder
+        )
+        self.gmail.batches.side_effect = lambda scan, _: [self.batches[scan.folder_id]]
+
+    def message(self, message_id, gmail_id, body):
+        summary = MessageSummary(
+            message_id, "sender@example.org", (self.access.account,), body,
+            datetime(2026, 1, 1, tzinfo=timezone.utc), False, gmail_message_id=gmail_id,
+        )
+        return CachedMessage(summary, body)
+
+    def refresh(self, service):
+        result = service.refresh(self.access, lambda _: None).result(5)
+        self.assertTrue(result.refreshed)
+        return result
+
+    def offline_mailbox(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        self.app = QApplication.instance() or QApplication([])
+        service = self.enterContext(closing(InboxService(self.path)))
+        window = MailboxWindow(demo=False)
+        self.addCleanup(window.deleteLater)
+        controller = InboxController(service, window)
+        controller._snapshot = service.snapshot().result(5)
+        controller._render_folders()
+        return service, window, controller
+
+    @staticmethod
+    def folders(window):
+        return {
+            item.data(Qt.ItemDataRole.UserRole): item.text()
+            for item in (window.folders.item(row) for row in range(window.folders.count()))
+        }
+
+    def test_one_spam_view_deduplicates_both_sources_and_keeps_recovered_mail(self):
+        with closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service:
+            result = self.refresh(service)
+            self.assertIn("Downloaded 3 messages from Gmail Spam.", result.message)
+            with patch("sigma_mail.inbox_service.predict", side_effect=lambda bodies, **_: [
+                body.startswith("Spam") for body in bodies
+            ]) as predict:
+                self.assertEqual(service.classify_spam(lambda _: None).result(5), "")
+                self.assertEqual(len(predict.call_args.args[0]), 4)
+
+        service, window, controller = self.offline_mailbox()
+        names = self.folders(window)
+        self.assertEqual(names["spam"], "Spam (2; 2 unread)")
+        self.assertEqual(names["recovered"], "Recovered mail (1; 1 unread)")
+        self.assertNotIn("review", names)
+        self.assertNotIn(self.junk.id, names)
+        spam = controller._folder_messages("spam")
+        self.assertEqual({mail.id for mail in spam}, {"1:1", f"{self.junk.id}:2:4"})
+        self.assertEqual([mail.id for mail in controller._folder_messages("inbox")], ["1:2"])
+        (recovered,) = controller._folder_messages("recovered")
+        self.assertEqual(recovered.id, f"{self.junk.id}:2:3")
+        content = service.read_body(recovered.id).result(5)
+        controller._show_received_message(recovered, content)
+        self.assertEqual(window.body.toPlainText(), "Ham from Gmail Spam")
+        self.assertEqual(window.content_state.text(), "Stored in Gmail Spam.")
+
+        controller._online = True
+        controller._network_info = None
+        controller._account = self.access.account
+        controller._select_folder("recovered")
+        window.messages.topLevelItem(0).setSelected(True)
+        self.assertEqual(controller._mutable_selection(), ((self.junk, (recovered,)),))
+
+    def test_manual_not_spam_overrides_model_and_survives_refresh_and_restart(self):
+        moved = self.batches[self.junk.id][1][1].summary
+        with closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service:
+            self.refresh(service)
+            with patch("sigma_mail.inbox_service.predict", return_value=[True] * 4):
+                service.classify_spam(lambda _: None).result(5)
+            service.correct_spam(moved, False).result(5)
+            self.refresh(service)
+        with closing(InboxCache(self.path)) as cache:
+            cache.save_model_results([("104", "sender@example.org", True)])
+        _, _, controller = self.offline_mailbox()
+        self.assertIn(moved, controller._folder_messages("recovered"))
+        self.assertNotIn(moved, controller._folder_messages("spam"))
+        self.gmail.move.assert_not_called()
+
+    def test_unavailable_or_incomplete_model_leaves_messages_in_needs_review(self):
+        with closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service:
+            self.refresh(service)
+            with patch("sigma_mail.inbox_service.predict", side_effect=SpamUnavailable("Unavailable")):
+                self.assertEqual(service.classify_spam(lambda _: None).result(5), "Unavailable")
+            self.assertFalse(service.snapshot().result(5).classified_ids)
+            with patch("sigma_mail.inbox_service.predict", return_value=[None] * 4):
+                service.classify_spam(lambda _: None).result(5)
+        service, window, controller = self.offline_mailbox()
+        self.assertEqual(self.folders(window)["review"], "Needs review (4; 4 unread)")
+        self.assertEqual(controller._folder_messages("spam"), ())
+        self.assertEqual(controller._folder_messages("recovered"), ())
+        self.assertEqual(len(controller._folder_messages("inbox")), 2)
+        content = service.read_body(f"{self.junk.id}:2:3").result(5)
+        self.assertEqual(content.text, "Ham from Gmail Spam")

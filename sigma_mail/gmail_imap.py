@@ -113,6 +113,11 @@ class CredentialStore:
     def save(self, account: str, password: str) -> None:
         self._vault().set_password(CREDENTIAL_SERVICE, account, password)
 
+    def remove(self, account: str) -> None:
+        vault = self._vault()
+        if vault.get_password(CREDENTIAL_SERVICE, account) is not None:
+            vault.delete_password(CREDENTIAL_SERVICE, account)
+
 
 @dataclass(frozen=True)
 class InboxScan:
@@ -183,7 +188,7 @@ class GmailInbox:
             if is_junk:
                 folders.append(
                     Folder(
-                        LABEL_PREFIX + name, "Gmail Spam (unclassified)", role="junk"
+                        LABEL_PREFIX + name, "Gmail Spam", role="junk"
                     )
                 )
                 continue

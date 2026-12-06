@@ -19,10 +19,11 @@ once after setting up the app environment:
 
 Refreshing Inbox downloads both Gmail Inbox and the Gmail Spam mailbox identified
 by IMAP's `\Junk` attribute. Gmail's label is kept separate from the local spam
-decision. Local Inbox shows mail classified as Not spam, whitelisted mail, and
-unclassified Gmail Inbox mail. **Gmail Spam (unclassified)** keeps unclassified
-Junk mail in its original context. **Spam (local)** shows mail classified as Spam
-or manually marked as spam. These local decisions do not change Gmail membership.
+decision. **Inbox** shows Gmail Inbox mail that has not been marked as Spam in
+Σ Mail. **Spam** shows local Spam decisions from either source. **Recovered
+mail** shows mail marked Not spam in Σ Mail that is still in Gmail Spam.
+**Needs review** is visible when downloaded mail is awaiting a local decision.
+These views work offline and local decisions do not change Gmail membership.
 
 Once a refresh is saved, mailbox actions are available while spam classification
 runs in the background. The separate CPU process uses local files only and has
@@ -37,7 +38,8 @@ whether to add it to the spam model.
 
 **Sender whitelist** adds or removes one parsed address at a time. Matching keeps
 the local part exact and normalizes the domain. Whitelisted senders bypass inference.
-Adding a sender also returns their existing model-marked spam to local Inbox.
+Adding a sender also returns their existing model-marked spam to Inbox or
+Recovered mail, depending on its Gmail source.
 Manual labels stay in place. Removal affects future classification.
 Select mail and use **Mark as spam** or **Mark as not spam** to correct it locally.
 Manual labels survive refresh and restart. Gmail mailbox membership is unaffected.
@@ -88,8 +90,8 @@ py -3.11 -m venv .venv
 
 Use **Basic** to search sender and recipient names and addresses, including
 available CC and BCC, or available body text. Basic treats characters such as
-`.` and `*` literally. Search covers cached Gmail mail across folders and local
-Sent copies. Drafts are excluded. Search works offline, with results limited
+`.` and `*` literally. Search covers cached Gmail mail across folders and
+**Local Sent**. Drafts are excluded. Search works offline, with results limited
 to mail and bodies stored on this device. **Incomplete cache** indicates that
 some cached messages have no searchable body.
 
