@@ -15,6 +15,7 @@ from .validation import validate_submission
 
 class LocalDraftController(QObject):
     saved = pyqtSignal()
+    submitted = pyqtSignal(str)
     close_aborted = pyqtSignal()
     _write_finished = pyqtSignal(object, object)
     _send_finished = pyqtSignal(object)
@@ -147,7 +148,6 @@ class LocalDraftController(QObject):
 
     def _finish_send(self, future: Future[SendResult | FieldError]) -> None:
         self._sending = False
-        request_close = self.close_pending
         self.close_pending = False
         try:
             result = future.result()
@@ -178,10 +178,11 @@ class LocalDraftController(QObject):
         self.window.save_status.setText(status)
         self.saved.emit()
         if (
-            request_close
-            and result.submission
+            result.submission
             and result.submission.state == "accepted"
+            and not result.error
         ):
+            self.submitted.emit(status)
             self.window.close()
         else:
             self.close_aborted.emit()
