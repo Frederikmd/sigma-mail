@@ -44,10 +44,19 @@ class InboxSnapshot:
 
     def incoming_messages(self, *, online: bool) -> tuple[MessageSummary, ...]:
         # Keep the current remote copy's ID so mailbox actions use its real UID.
+        current_label_ids = {
+            mail.gmail_message_id
+            for folder in self.folders
+            if folder.role == "mail" and folder.provider_present
+            for mail in self.folder_messages.get(folder.id, ())
+            if mail.provider_present and mail.gmail_message_id is not None
+        }
         incoming = {}
         for mail in self.messages:
-            if mail.id in self.trashed_inbox_ids or (
-                online and not mail.provider_present
+            if not mail.provider_present and (
+                online
+                or mail.id in self.trashed_inbox_ids
+                or mail.gmail_message_id in current_label_ids
             ):
                 continue
             key = mail.gmail_message_id or mail.id
@@ -795,9 +804,25 @@ class InboxCache:
         if row is None:
             return MissingContent("The message is missing from the local cache.")
         headers, present, body, reason = row
+        summary = self._summary(headers, present)
+        if body is None and summary.gmail_message_id is not None:
+            # Gmail labels share a message body, while each folder keeps its own UID.
+            cached = self._db.execute(
+                """
+                SELECT body FROM inbox
+                WHERE body IS NOT NULL AND json_extract(headers, '$.gmail_message_id') = ?
+                UNION ALL
+                SELECT body FROM folder_messages
+                WHERE body IS NOT NULL AND json_extract(headers, '$.gmail_message_id') = ?
+                LIMIT 1
+                """,
+                (summary.gmail_message_id, summary.gmail_message_id),
+            ).fetchone()
+            if cached is not None:
+                body = cached[0]
         if body is None:
             return MissingContent(reason)
-        return AvailableContent(self._summary(headers, present), body)
+        return AvailableContent(summary, body)
 
     @staticmethod
     def _summary(headers: str, present: int) -> MessageSummary:

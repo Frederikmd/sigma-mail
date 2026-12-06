@@ -419,6 +419,8 @@ class InboxService:
             progress(f"Cached {downloaded} of {total} messages in {folder.name}…")
         if self._cancelled.is_set():
             raise RefreshError("Refresh cancelled.")
+        if downloaded != total:
+            raise RefreshError(f"Gmail did not return every message in {folder.name}.")
         self._storage.submit(
             lambda: self._cache().finish_scan(scan.uid_validity, folder.id)
         ).result()
