@@ -45,6 +45,9 @@ class TemplateController(QObject):
             self._load_error = ""
         self.changed.emit(self._templates)
 
+    def reset(self) -> None:
+        self._loaded(())
+
     def _find(self, template_id: str | None) -> MailTemplate | None:
         return next((item for item in self._templates if item.id == template_id), None)
 

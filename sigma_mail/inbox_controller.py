@@ -49,6 +49,7 @@ class InboxController(QObject):
     search_ready = pyqtSignal(int, object)
     spam_ready = pyqtSignal(object)
     whitelist_ready = pyqtSignal(object)
+    account_action_ready = pyqtSignal(object)
     _inbox = Folder("inbox", "Inbox")
 
     def __init__(self, service: InboxService, window: MailboxWindow) -> None:
@@ -67,6 +68,8 @@ class InboxController(QObject):
         self._body_request = 0
         self._refreshing = False
         self._online = False
+        self._manually_disconnected = False
+        self._account_action: Literal["disconnect", "remove"] | None = None
         self._closing = False
         self._status_after_load = ""
         self._try_saved_sign_in = False
@@ -86,6 +89,9 @@ class InboxController(QObject):
             self._network_info.reachabilityChanged.connect(self._reachability_changed)
 
         self._connect = window.add_connect_action()
+        self._disconnect, self._remove_account = window.add_account_actions()
+        self._disconnect.triggered.connect(self.disconnect_account)
+        self._remove_account.triggered.connect(self.remove_account)
         toolbar = window.findChild(QToolBar)
         toolbar.addAction("Sender whitelist").triggered.connect(self.manage_whitelist)
         window.whitelist_sender_button.clicked.connect(self.whitelist_selected_sender)
@@ -126,6 +132,8 @@ class InboxController(QObject):
         self.spam_progress.connect(self._show_spam_progress, queued)
         self.classification_ready.connect(self._classification_finished, queued)
         self.search_ready.connect(self._search_finished, queued)
+        self.account_action_ready.connect(self._account_action_finished, queued)
+        self._update_account_actions()
         self._update_folder_actions()
         self._load_whitelist()
 
@@ -147,10 +155,12 @@ class InboxController(QObject):
         selected = []
         for message_id in self._selected_ids():
             message = self._messages.get(message_id)
+            source = self._mail_folder(remote_folder_id(message_id))
             if (
                 message is not None
                 and not message.is_draft
                 and message_id not in local_sent
+                and (source is None or source.role != "sent")
             ):
                 selected.append(message)
         return tuple(selected)
@@ -281,15 +291,84 @@ class InboxController(QObject):
         self._update_whitelist_controls()
 
     def connect_account(self) -> None:
-        if self._refreshing or self._closing:
+        if self._refreshing or self._closing or self._account_action:
             return
         if self._account:
             self._start_refresh(Access(self._account), try_saved_sign_in=True)
         else:
             self._prompt_for_app_password()
 
+    def disconnect_account(self) -> None:
+        if self._account_action or self._closing or not (self._online or self._refreshing):
+            return
+        self._begin_account_action("disconnect", "Disconnecting from Gmail…")
+        self._service.disconnect().add_done_callback(self.account_action_ready.emit)
+
+    def remove_account(self) -> None:
+        if self._account_action or self._closing or not self._account:
+            return
+        if not self._window.confirm_account_removal(self._account):
+            return
+        self._begin_account_action("remove", "Removing account from this device…")
+        self._invalidate_search()
+        self._window.setEnabled(False)
+        for editor in self._editors.values():
+            editor.window.setEnabled(False)
+        self._service.remove_account(self._account).add_done_callback(
+            self.account_action_ready.emit
+        )
+
+    def _begin_account_action(
+        self, action: Literal["disconnect", "remove"], status: str
+    ) -> None:
+        self._account_action = action
+        self._online = False
+        self._manually_disconnected = True
+        self._try_saved_sign_in = False
+        self._prompt_after_load = False
+        self._status_after_load = ""
+        self._window.show_action_status(status)
+        self._update_connection_status()
+        self._update_account_actions()
+        self._update_folder_actions()
+
+    def _account_action_finished(self, future: Future) -> None:
+        action = self._account_action
+        if action is None:
+            return
+        try:
+            failure = future.result()
+        except Exception:
+            failure = StorageFailure("The account operation could not finish. Try again.")
+        self._account_action = None
+        self._refreshing = False
+        if action == "remove":
+            self._window.setEnabled(True)
+            if failure is None:
+                for editor in tuple(self._editors.values()):
+                    editor.discard_for_account_removal()
+                self._templates.reset()
+                self._discard_search()
+                self._account = ""
+                self._snapshot = InboxSnapshot("", ())
+                self._folder_id = "inbox"
+                self._whitelist_addresses = ()
+                self._window.show_spam_status("")
+                self._render_folders()
+            else:
+                for editor in self._editors.values():
+                    editor.window.setEnabled(True)
+        if failure is not None:
+            self._status_after_load = failure.reason
+        elif action == "disconnect":
+            self._status_after_load = "Disconnected from Gmail. Local data is still available."
+        else:
+            self._status_after_load = "Account removed from this device."
+        self._update_connection_status()
+        self.start()
+
     def _prompt_for_app_password(self) -> None:
-        if self._refreshing or self._closing:
+        if self._refreshing or self._closing or self._account_action:
             return
         dialog = QDialog(self._window)
         dialog.setWindowTitle("Connect to Gmail")
@@ -332,9 +411,9 @@ class InboxController(QObject):
         self._start_refresh(Access(address, secret, save))
 
     def refresh(self) -> None:
-        if self._account:
+        if self._account and not self._manually_disconnected:
             folder = self._mail_folder(self._folder_id) or self._inbox
-            self._start_refresh(Access(self._account), folder.id)
+            self._start_refresh(Access(self._account), folder.id, include_sent=True)
 
     def _start_refresh(
         self,
@@ -342,12 +421,16 @@ class InboxController(QObject):
         folder_id: str = "inbox",
         *,
         try_saved_sign_in: bool = False,
+        include_sent: bool = False,
     ) -> None:
-        if self._refreshing or self._closing:
+        if self._refreshing or self._closing or self._account_action:
             return
+        self._manually_disconnected = False
         self._try_saved_sign_in = try_saved_sign_in
         self._begin_operation("Connecting to Gmail…")
-        future = self._service.refresh(access, self.progress.emit, folder_id)
+        future = self._service.refresh(
+            access, self.progress.emit, folder_id, include_sent=include_sent
+        )
         future.add_done_callback(self.refresh_ready.emit)
 
     def _begin_operation(self, status: str) -> None:
@@ -355,6 +438,7 @@ class InboxController(QObject):
         self._connect.setEnabled(False)
         self._window.refresh_action.setEnabled(False)
         self._window.show_action_status(status)
+        self._update_account_actions()
         self._update_folder_actions()
 
     def _network_unavailable(self) -> bool:
@@ -370,12 +454,21 @@ class InboxController(QObject):
             if not self._closing:
                 self._render_folders()
         self._update_connection_status()
+        self._update_account_actions()
         self._update_folder_actions()
 
     def _update_connection_status(self) -> None:
-        account = f" · {self._account}" if self._account else ""
-        state = "Gmail online" if self._online else "Offline cache"
-        self._window.demo_status.setText(f"{state}{account} · Manual Gmail refresh")
+        self._window.show_connection(self._online, self._account)
+        for editor in self._editors.values():
+            editor.set_online(self._online)
+
+    def _update_account_actions(self) -> None:
+        available = not (self._account_action or self._closing)
+        self._disconnect.setEnabled(available and (self._online or self._refreshing))
+        self._remove_account.setEnabled(available and bool(self._account))
+        if not available:
+            self._connect.setEnabled(False)
+            self._window.refresh_action.setEnabled(False)
 
     def _mail_folder(self, folder_id: str) -> Folder | None:
         if folder_id == self._inbox.id:
@@ -549,7 +642,7 @@ class InboxController(QObject):
         ).add_done_callback(self.refresh_ready.emit)
 
     def _show_progress(self, message: str) -> None:
-        if not self._closing:
+        if not self._closing and not self._account_action:
             self._window.show_action_status(message)
 
     def _start_classification(self) -> None:
@@ -567,6 +660,9 @@ class InboxController(QObject):
 
     def _classification_finished(self, future: Future[str]) -> None:
         self._classifying = False
+        if self._account_action == "remove":
+            self._classify_again = False
+            return
         if self._closing:
             return
         try:
@@ -581,6 +677,8 @@ class InboxController(QObject):
 
     def _refresh_finished(self, future: Future[MailboxResult]) -> None:
         self._refreshing = False
+        if self._account_action:
+            return
         if self._closing:
             self._window.close()
             return
@@ -592,6 +690,7 @@ class InboxController(QObject):
                 online=False,
             )
         self._online = result.online and not self._network_unavailable()
+        self._update_connection_status()
         self._prompt_after_load = self._try_saved_sign_in and result.needs_app_password
         self._try_saved_sign_in = False
         self._status_after_load = result.message
@@ -600,13 +699,12 @@ class InboxController(QObject):
             self._start_classification()
 
     def _show_snapshot(self, future: Future[InboxSnapshot]) -> None:
-        if self._closing:
+        if self._closing or self._account_action:
             return
         try:
             snapshot = future.result()
         except Exception:
-            self._window.demo_status.setText("Could not open the local Inbox cache.")
-            self._window.show_action_status("Check the cache path and restart Σ Mail.")
+            self._window.show_action_status("Could not open the local cache. Check the cache path and restart Σ Mail.")
             return
         self._account = snapshot.account
         self._snapshot = snapshot
@@ -617,7 +715,10 @@ class InboxController(QObject):
             return
         self._update_connection_status()
         self._connect.setEnabled(True)
-        self._window.refresh_action.setEnabled(bool(self._account))
+        self._window.refresh_action.setEnabled(
+            bool(self._account) and not self._manually_disconnected
+        )
+        self._update_account_actions()
         if self._status_after_load:
             self._window.show_action_status(self._status_after_load)
             self._status_after_load = ""
@@ -629,12 +730,16 @@ class InboxController(QObject):
             QTimer.singleShot(0, self._prompt_for_app_password)
 
     def _render_folders(self) -> None:
+        needs_review = Folder("review", "Needs review")
+        review_folders = (needs_review,) if self._folder_messages(needs_review.id) else ()
+        if self._folder_id == needs_review.id and not review_folders:
+            self._folder_id = self._inbox.id
         standard_folders = (
             self._inbox,
             Folder("drafts", "Drafts", role="drafts"),
-            Folder("sent", "Sent (local)", role="sent"),
-            Folder("spam", "Spam (local)"),
-            *(folder for folder in self._snapshot.folders if folder.role == "junk"),
+            Folder("sent", "Sent", role="sent"),
+            Folder("spam", "Spam"),
+            *review_folders,
             *(folder for folder in self._snapshot.folders if folder.role == "trash"),
         )
         gmail_folders = tuple(
@@ -671,28 +776,21 @@ class InboxController(QObject):
 
     def _folder_messages(self, folder_id: str) -> tuple[MessageSummary, ...]:
         folder = self._mail_folder(folder_id)
-        if folder_id in ("inbox", "spam") or (folder and folder.role == "junk"):
+        if folder_id in ("inbox", "spam", "review"):
             incoming = self._snapshot.incoming_messages(online=self._online)
             classified = self._snapshot.classified_ids
             spam = self._snapshot.spam_ids
             if folder_id == "spam":
                 return tuple(mail for mail in incoming if mail.id in spam)
-            if folder_id == "inbox":
-                return tuple(
-                    mail
-                    for mail in incoming
-                    if mail.id not in spam
-                    and (mail.id in classified or remote_folder_id(mail.id) == "inbox")
-                )
+            if folder_id == "review":
+                return tuple(mail for mail in incoming if mail.id not in classified)
             return tuple(
-                mail
-                for mail in incoming
-                if mail.id not in classified and remote_folder_id(mail.id) == folder_id
+                mail for mail in incoming if mail.id in classified and mail.id not in spam
             )
         if folder_id == "drafts":
             return self._snapshot.drafts
         if folder_id == "sent":
-            return self._snapshot.sent
+            return self._snapshot.sent_messages(online=self._online)
         messages = self._snapshot.folder_messages.get(folder_id, ())
         if self._online and folder is not None and folder.provider_present:
             return tuple(message for message in messages if message.provider_present)
@@ -733,7 +831,7 @@ class InboxController(QObject):
         if len(items) > 1:
             self._window.show_no_selection()
             self._window.subject.setText(f"{len(items)} messages selected")
-            self._window.content_state.setText("Select one message to read it.")
+            self._window.show_content_status("Select one message to read it.")
             return
         message_id = items[0].data(0, Qt.ItemDataRole.UserRole)
         message = self._messages.get(message_id)
@@ -741,7 +839,7 @@ class InboxController(QObject):
             return
         self._show_received_message(message, None)
         local_sent = (
-            self._folder_id == "sent"
+            any(mail.id == message_id for mail in self._snapshot.sent)
             if self._search_view is None
             else message_id in self._search_view[1].local_sent_ids
         )
@@ -826,8 +924,19 @@ class InboxController(QObject):
     def _show_received_message(
         self, message: MessageSummary, result: ContentResult | None
     ) -> None:
+        source = self._mail_folder(remote_folder_id(message.id))
+        source_notice = ""
+        if source is not None and source.role == "junk":
+            source_notice = (
+                "Stored in Gmail Spam."
+                if message.provider_present
+                else "Downloaded from Gmail Spam."
+            )
         self._window.show_message(
-            message, result, spam_source=self._snapshot.spam_sources.get(message.id)
+            message,
+            result,
+            spam_source=self._snapshot.spam_sources.get(message.id),
+            source_notice=source_notice,
         )
 
     def _show_draft(
@@ -849,9 +958,14 @@ class InboxController(QObject):
                 self._selected_content = content
             self._window.show_message(summary, content)
             if summary.submission_locked:
-                self._window.content_state.setText(UNCERTAIN_MESSAGE)
+                self._window.show_content_status(UNCERTAIN_MESSAGE)
             elif not summary.is_draft:
-                self._window.content_state.setText("Gmail accepted the submission.")
+                sent_status = (
+                    "Confirmed in Gmail Sent."
+                    if summary.gmail_message_id
+                    else "Awaiting confirmation in Gmail Sent."
+                )
+                self._window.show_content_status(f"Gmail accepted the submission. {sent_status}")
             return
         result = draft or MissingContent("The draft is missing from local storage.")
         self._window.show_message(summary, result)
@@ -883,7 +997,7 @@ class InboxController(QObject):
             return
         window = ComposerWindow(self._window, demo=False)
         editor = LocalDraftController(
-            self._service, window, draft, saved=saved, blocked=blocked
+            self._service, window, draft, saved=saved, blocked=blocked, online=self._online
         )
         self._templates.attach_composer(window)
         self._editors[draft.id] = editor
@@ -904,6 +1018,9 @@ class InboxController(QObject):
             QTimer.singleShot(0, self._window.close)
 
     def _close_window(self, event: QCloseEvent) -> None:
+        if self._account_action:
+            event.ignore()
+            return
         self._waiting_for_editor = None
         for draft_id, editor in tuple(self._editors.items()):
             if not editor.window.close():

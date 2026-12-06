@@ -24,6 +24,8 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QLineEdit,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -207,7 +209,16 @@ class MailboxWindow(QMainWindow):
             else "Opening local Inbox cache…"
         )
         self.demo_status.setProperty("muted", True)
-        layout.addWidget(self.demo_status)
+        if demo:
+            layout.addWidget(self.demo_status)
+        else:
+            connection = QHBoxLayout()
+            connection.setSpacing(6)
+            self.connection_dot = QLabel("●")
+            connection.addWidget(self.connection_dot)
+            connection.addWidget(self.demo_status, 1)
+            layout.addLayout(connection)
+            self.show_connection(False, "")
         search_controls = self._search_controls()
         simulation_controls = self._simulation_controls()
         layout.addWidget(search_controls)
@@ -302,6 +313,10 @@ class MailboxWindow(QMainWindow):
         if not self._demo:
             self.mark_spam_action = QAction("Mark as spam", self)
             self.mark_not_spam_action = QAction("Mark as not spam", self)
+            for action in (self.mark_spam_action, self.mark_not_spam_action):
+                action.setToolTip(
+                    "Change the spam decision in Σ Mail. The Gmail folder is unchanged."
+                )
             self.mark_spam_action.setEnabled(False)
             self.mark_not_spam_action.setEnabled(False)
         if self._demo:
@@ -471,7 +486,7 @@ class MailboxWindow(QMainWindow):
         return panel
 
     def show_search_status(self, message: str, *, running: bool = False) -> None:
-        scope = "Search covers cached Gmail mail, local Sent and available bodies."
+        scope = "Search covers cached mail, including Sent. Body search uses downloaded text."
         self.search_status.setText(f"{message} {scope}" if message else scope)
         self.cancel_search_button.setEnabled(running)
 
@@ -543,6 +558,49 @@ class MailboxWindow(QMainWindow):
         if isinstance(button, QToolButton):
             button.setAutoRaise(False)
         return action
+
+    def add_account_actions(self) -> tuple[QAction, QAction]:
+        toolbar = self.findChild(QToolBar)
+        button = QToolButton(toolbar)
+        button.setText("Account")
+        button.setAutoRaise(False)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(button)
+        menu.setToolTipsVisible(True)
+        disconnect = menu.addAction("Disconnect from Gmail")
+        disconnect.setToolTip("Stay offline and keep local data and the saved password.")
+        remove = menu.addAction("Remove account from this device")
+        button.setMenu(menu)
+        toolbar.addWidget(button)
+        return disconnect, remove
+
+    def show_connection(self, online: bool, account: str) -> None:
+        state = "Gmail online" if online else "Offline"
+        self.demo_status.setText(f"{state} · {account}" if account else state)
+        colour = "#187047" if online else "#ae362f"
+        self.connection_dot.setStyleSheet(f"color: {colour}")
+        help_text = "Select Refresh to check Gmail for updates."
+        self.demo_status.setToolTip(help_text)
+        self.connection_dot.setToolTip(help_text)
+
+    def confirm_account_removal(self, account: str) -> bool:
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Remove account from this device")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"Remove {account} from this device?")
+        dialog.setInformativeText(
+            "This removes the saved password, downloaded mail, local Sent records, "
+            "drafts, templates, sender whitelist entries and local spam decisions. "
+            "Drafts, templates and whitelist entries stored only on this device "
+            "cannot be restored from Gmail. Messages in Gmail stay as they are."
+        )
+        remove = dialog.addButton("Remove account", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        return dialog.clickedButton() is remove
 
     def choose_move_destination(
         self, folders: tuple[Folder, ...], current_folder_id: str | None
@@ -664,6 +722,11 @@ class MailboxWindow(QMainWindow):
         gmail_folders: tuple[Folder, ...] = (),
     ) -> None:
         self.folders.clear()
+        hints = {
+            "sent": "Downloaded Gmail Sent mail and submissions made through Σ Mail.",
+            "spam": "Mail marked as Spam in Σ Mail.",
+            "review": "Downloaded mail without a spam decision.",
+        }
         sections = (("", folders),)
         if gmail_folders:
             sections = (("Standard folders", folders), ("Gmail folders", gmail_folders))
@@ -683,7 +746,7 @@ class MailboxWindow(QMainWindow):
                 if not folder.provider_present:
                     text += " · Cached only"
                 item = QListWidgetItem(text)
-                item.setToolTip(text)
+                item.setToolTip(hints.get(folder.id, text) if not self._demo else text)
                 item.setData(Qt.ItemDataRole.UserRole, folder.id)
                 self.folders.addItem(item)
 
@@ -768,7 +831,7 @@ class MailboxWindow(QMainWindow):
             self.sender_line.setToolTip("")
             self.set_sender_whitelist_state(can_add=False, already_added=False)
         self.spam_indicator.hide()
-        self.content_state.setText("Select a message to display its headers and body.")
+        self.show_content_status("Select a message to display its headers and body.")
         self.body.clear()
         self.reply_action.setEnabled(False)
         self.forward_action.setEnabled(False)
@@ -780,6 +843,7 @@ class MailboxWindow(QMainWindow):
         result: ContentResult | None,
         *,
         spam_source: str | None = None,
+        source_notice: str = "",
     ) -> None:
         if isinstance(result, AvailableContent):
             summary = result.headers
@@ -819,43 +883,39 @@ class MailboxWindow(QMainWindow):
             action.setToolTip("Requires a downloaded message with a complete body.")
         self._show_draft_controls(summary.is_draft)
         self.body.clear()
+        notices = []
+        if not summary.provider_present:
+            notices.append("Cached only · No longer in this Gmail folder.")
+        if source_notice:
+            notices.append(source_notice)
         if isinstance(result, AvailableContent):
-            state = (
-                "Complete content"
-                if result.completeness == "complete"
-                else "Partial content"
-            )
+            if result.completeness != "complete":
+                notices.append("The downloaded body is incomplete.")
             if not result.text:
-                state += " · Empty body"
-            self.content_state.setText(state)
+                notices.append("Empty body.")
             if summary.is_simulated_submission:
-                self.content_state.setText(
-                    f"{state} · Simulated submission - nothing was sent."
-                )
+                notices.append("Simulated submission - nothing was sent.")
             self.body.setPlainText(result.text)
         elif isinstance(result, MissingContent):
-            self.content_state.setText(f"Body unavailable. {result.coverage}")
+            notices.append(f"Body unavailable. {result.coverage}")
         elif isinstance(result, StorageFailure):
-            self.content_state.setText(f"Storage error: {result.reason}")
+            notices.append(f"Storage error: {result.reason}")
         elif result is None:
-            self.content_state.setText("Loading cached body…")
+            notices.append("Loading cached body…")
         if (
             not self._demo
             and not summary.is_draft
             and result is not None
             and not can_quote
         ):
-            self.content_state.setText(
-                f"{self.content_state.text()} Reply and Forward need the full cached body."
-            )
+            notices.append("Reply and Forward need the full cached body.")
         elif not self._demo and can_quote and not has_reply_address:
-            self.content_state.setText(
-                f"{self.content_state.text()} Reply needs a cached sender or Reply-To address."
-            )
-        if not summary.provider_present:
-            self.content_state.setText(
-                f"Cached only · No longer in this Gmail folder. {self.content_state.text()}"
-            )
+            notices.append("Reply needs a cached sender or Reply-To address.")
+        self.show_content_status(" ".join(notices))
+
+    def show_content_status(self, text: str) -> None:
+        self.content_state.setText(text)
+        self.content_state.setVisible(bool(text))
 
     def _folder_changed(
         self, current: QListWidgetItem | None, previous: QListWidgetItem | None

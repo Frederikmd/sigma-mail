@@ -78,6 +78,33 @@ class InboxSnapshot:
         )
 
 
+    def sent_messages(self, *, online: bool) -> tuple[MessageSummary, ...]:
+        sent = {}
+        for folder in self.folders:
+            if folder.role != "sent":
+                continue
+            for mail in self.folder_messages.get(folder.id, ()):
+                if online and not mail.provider_present:
+                    continue
+                key = mail.gmail_message_id or mail.id
+                if key not in sent or mail.provider_present:
+                    sent[key] = mail
+        header_keys: dict[str, set[str]] = {}
+        for key, mail in sent.items():
+            if mail.internet_message_id:
+                header_keys.setdefault(mail.internet_message_id, set()).add(key)
+        # If a refresh was incomplete, hide the duplicate while keeping the
+        # local record's confirmation status unchanged.
+        for mail in self.sent:
+            key = mail.gmail_message_id or mail.id
+            if not mail.gmail_message_id and mail.internet_message_id:
+                matches = header_keys.get(mail.internet_message_id, set())
+                if len(matches) == 1:
+                    key = next(iter(matches))
+            sent[key] = mail
+        return tuple(sorted(sent.values(), key=lambda mail: (mail.date, mail.id), reverse=True))
+
+
 def remote_folder_id(message_id: str) -> str:
     parts = message_id.rsplit(":", 2)
     return parts[0] if len(parts) == 3 else "inbox"
@@ -203,6 +230,23 @@ class InboxCache:
         row = self._db.execute("SELECT account FROM profile WHERE id = 1").fetchone()
         return row[0] if row else ""
 
+    def remove_account(self, account: str) -> None:
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if not account or self.account != account:
+                raise ValueError("The local account has changed.")
+            self._db.execute("DELETE FROM submissions")
+            self._db.execute("DELETE FROM drafts")
+            self._db.execute("DELETE FROM templates")
+            self._db.execute("DELETE FROM sender_whitelist")
+            self._db.execute("DELETE FROM spam_labels")
+            self._db.execute("DELETE FROM inbox_trash_moves")
+            self._db.execute("DELETE FROM folder_messages")
+            self._db.execute("DELETE FROM gmail_folders")
+            self._db.execute("DELETE FROM inbox")
+            self._db.execute("DELETE FROM scan_uids")
+            self._db.execute("DELETE FROM profile WHERE account = ?", (account,))
+
     def begin_scan(self, account: str) -> None:
         with self._db:
             self._db.execute("INSERT OR IGNORE INTO profile VALUES (1, ?)", (account,))
@@ -292,10 +336,22 @@ class InboxCache:
                 )
                 self._db.execute("INSERT INTO scan_uids VALUES (?)", (uid,))
 
-    def finish_scan(self, uid_validity: int, folder_id: str = "inbox") -> None:
+    def finish_scan(
+        self,
+        uid_validity: int,
+        folder_id: str = "inbox",
+        *,
+        observed_uids: tuple[int, ...] | None = None,
+    ) -> None:
         table, _, _, scope = self._mailbox_scope(folder_id)
         folder_filter = "folder_id = ? AND " if scope else ""
         with self._db:
+            if observed_uids is not None:
+                # Sent downloads a recent window. Older listed UIDs are still present.
+                self._db.executemany(
+                    "INSERT OR IGNORE INTO scan_uids VALUES (?)",
+                    ((uid,) for uid in observed_uids),
+                )
             self._db.execute(
                 f"""
                 UPDATE {table} SET present = 0
@@ -314,6 +370,28 @@ class InboxCache:
                     """,
                     (uid_validity,),
                 )
+            elif observed_uids is not None:
+                self._reconcile_cached_sent(folder_id)
+
+    def _reconcile_cached_sent(self, folder_id: str) -> None:
+        attempts = self.unreconciled_sent()
+        if not attempts:
+            return
+        matches: dict[str, set[str | None]] = {}
+        for header_id, gmail_id in self._db.execute("""
+            SELECT json_extract(m.headers, '$.internet_message_id'),
+                   json_extract(m.headers, '$.gmail_message_id')
+            FROM folder_messages AS m JOIN gmail_folders AS f ON f.id = m.folder_id
+            WHERE m.folder_id = ? AND m.present = 1 AND f.role = 'sent' AND f.present = 1
+            """, (folder_id,)):
+            if header_id:
+                matches.setdefault(header_id, set()).add(gmail_id)
+        for attempt_id, header_id in attempts:
+            ids = matches.get(header_id, set())
+            if len(ids) == 1:
+                gmail_id = next(iter(ids))
+                if gmail_id:
+                    self._confirm_sent(attempt_id, gmail_id)
 
     def record_inbox_trash_moves(
         self, uid_validity: int, uids: tuple[int, ...]
@@ -337,7 +415,8 @@ class InboxCache:
         messages.sort(key=lambda message: (message.date, message.id), reverse=True)
         draft_rows = self._db.execute("""
             SELECT d.id, d.sender, d.recipient_to, d.cc, d.bcc, d.subject,
-                   COALESCE(s.updated_at, d.updated_at), s.state, s.provider_message_id
+                   COALESCE(s.updated_at, d.updated_at), s.state,
+                   s.provider_message_id, s.message_id
             FROM drafts AS d
             LEFT JOIN submissions AS s ON s.draft_id = d.id AND s.state != 'failed'
             ORDER BY COALESCE(s.updated_at, d.updated_at) DESC, d.id
@@ -354,12 +433,15 @@ class InboxCache:
             updated_at,
             state,
             provider_message_id,
+            header_id,
         ) in draft_rows:
             summary = self._draft_summary(
                 draft_id, sender, recipient, cc, bcc, subject, updated_at, state
             )
             if state == "accepted":
-                sent.append(replace(summary, gmail_message_id=provider_message_id))
+                sent.append(replace(
+                    summary, gmail_message_id=provider_message_id, internet_message_id=header_id
+                ))
             else:
                 drafts.append(summary)
         folders = tuple(
@@ -695,13 +777,16 @@ class InboxCache:
 
     def confirm_sent(self, attempt_id: str, provider_message_id: str) -> None:
         with self._db:
-            self._db.execute(
-                """
-                UPDATE submissions SET provider_message_id = ?
-                WHERE id = ? AND state = 'accepted' AND provider_message_id IS NULL
-                """,
-                (provider_message_id, attempt_id),
-            )
+            self._confirm_sent(attempt_id, provider_message_id)
+
+    def _confirm_sent(self, attempt_id: str, provider_message_id: str) -> None:
+        self._db.execute(
+            """
+            UPDATE submissions SET provider_message_id = ?
+            WHERE id = ? AND state = 'accepted' AND provider_message_id IS NULL
+            """,
+            (provider_message_id, attempt_id),
+        )
 
     def record_submission(self, attempt_id: str, result: Submission) -> None:
         with self._db:

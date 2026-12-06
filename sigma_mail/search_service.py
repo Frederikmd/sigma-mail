@@ -31,6 +31,10 @@ class SearchService:
     def cancel(self) -> None:
         self._cancelled.set()
 
+    def wait_for_idle(self) -> None:
+        self.cancel()
+        self._monitor.submit(lambda: None).result()
+
     def close(self) -> None:
         self.cancel()
         self._monitor.shutdown(wait=True, cancel_futures=True)
