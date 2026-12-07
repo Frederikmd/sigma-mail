@@ -293,7 +293,9 @@ class InboxController(QObject):
         if self._refreshing or self._closing or self._account_action:
             return
         if self._account:
-            self._start_refresh(Access(self._account), try_saved_sign_in=True)
+            self._start_refresh(
+                Access(self._account), try_saved_sign_in=True, include_custom_folders=True
+            )
         else:
             self._prompt_for_app_password()
 
@@ -407,7 +409,7 @@ class InboxController(QObject):
         if not valid or not secret or not secret.isascii() or not secret.isalnum():
             self._window.show_action_status("Enter a Gmail address and app password.")
             return
-        self._start_refresh(Access(address, secret, save))
+        self._start_refresh(Access(address, secret, save), include_custom_folders=True)
 
     def refresh(self) -> None:
         if self._account and not self._manually_disconnected:
@@ -421,6 +423,7 @@ class InboxController(QObject):
         *,
         try_saved_sign_in: bool = False,
         include_sent: bool = False,
+        include_custom_folders: bool = False,
     ) -> None:
         if self._refreshing or self._closing or self._account_action:
             return
@@ -428,7 +431,11 @@ class InboxController(QObject):
         self._try_saved_sign_in = try_saved_sign_in
         self._begin_operation("Connecting to Gmail…")
         future = self._service.refresh(
-            access, self.progress.emit, folder_id, include_sent=include_sent
+            access,
+            self.progress.emit,
+            folder_id,
+            include_sent=include_sent,
+            include_custom_folders=include_custom_folders,
         )
         future.add_done_callback(self.refresh_ready.emit)
 

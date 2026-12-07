@@ -40,6 +40,59 @@ class OfflineMembershipChecks(unittest.TestCase):
         self.gmail.batches.return_value = batches
         return service.refresh(self.access, lambda _: None, folder.id).result(5)
 
+    def test_connect_downloads_custom_folders_before_they_are_opened(self):
+        projects = Folder("gmail:Projects", "Projects")
+        labeled = replace(self.message, id="gmail:test:31:5")
+        project = replace(self.other, id="gmail:Projects:42:6")
+        self.gmail.list_folders.return_value = (self.label, projects, self.trash)
+        scans = {
+            "inbox": InboxScan(10, ()),
+            self.label.id: InboxScan(31, (5,), self.label.id),
+            projects.id: InboxScan(42, (6,), projects.id),
+        }
+        batches = {
+            "inbox": [],
+            self.label.id: [[(5, CachedMessage(labeled, self.body))]],
+            projects.id: [[(6, CachedMessage(project, "Project message."))]],
+        }
+        self.gmail.scan.side_effect = scans.__getitem__
+        self.gmail.batches.side_effect = lambda scan, _: batches[scan.folder_id]
+
+        with self.service() as service:
+            result = service.refresh(self.access, lambda _: None, include_custom_folders=True).result(5)
+            self.assertTrue(result.online)
+            self.assertIn("Synced 2 of 2 custom Gmail folders.", result.message)
+
+        with closing(InboxCache(self.path)) as cache:
+            snapshot = cache.snapshot()
+            self.assertEqual(snapshot.folder_messages[self.label.id], (labeled,))
+            self.assertEqual(snapshot.folder_messages[projects.id], (project,))
+            self.assertEqual(cache.read_body(labeled.id).text, self.body)
+            self.assertEqual(cache.read_body(project.id).text, "Project message.")
+        self.assertEqual([call.args[0] for call in self.gmail.scan.call_args_list], list(scans))
+
+    def test_partial_custom_folder_sync_keeps_cached_mail_and_reports_failure(self):
+        projects = Folder("gmail:Projects", "Projects")
+        labeled = replace(self.message, id="gmail:test:31:5")
+        self.gmail.list_folders.return_value = (self.label, projects)
+        with self.service() as service:
+            result = self.refresh(service, self.label, 31, (5,), [[(5, CachedMessage(labeled, self.body))]])
+            self.assertTrue(result.refreshed)
+            self.gmail.scan.side_effect = [
+                InboxScan(10, ()),
+                InboxScan(31, (7,), self.label.id),
+                InboxScan(42, (), projects.id),
+            ]
+            self.gmail.batches.return_value = []
+            result = service.refresh(self.access, lambda _: None, include_custom_folders=True).result(5)
+            self.assertTrue(result.online)
+            self.assertIn("Synced 1 of 2 custom Gmail folders.", result.message)
+            self.assertIn("Could not sync “test”.", result.message)
+
+        with closing(InboxCache(self.path)) as cache:
+            self.assertEqual(cache.snapshot().folder_messages[self.label.id], (labeled,))
+            self.assertEqual(cache.read_body(labeled.id).text, self.body)
+
     def test_completed_inbox_refresh_hides_only_stale_membership(self):
         labeled = replace(self.message, id="gmail:test:31:5")
         other_batch = [(6, CachedMessage(self.other, "A different alert."))]

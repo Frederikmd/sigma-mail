@@ -381,9 +381,13 @@ class InboxService:
         folder_id: str = "inbox",
         *,
         include_sent: bool = False,
+        include_custom_folders: bool = False,
     ) -> Future[MailboxResult]:
         self._cancelled.clear()
-        return self._network.submit(self._refresh, access, progress, folder_id, include_sent)
+        return self._network.submit(
+            self._refresh, access, progress, folder_id,
+            include_sent=include_sent, include_custom_folders=include_custom_folders,
+        )
 
     def _password_for(self, access: Access) -> str:
         if access.password:
@@ -463,7 +467,9 @@ class InboxService:
         access: Access,
         progress: Callable[[str], None],
         folder_id: str,
+        *,
         include_sent: bool,
+        include_custom_folders: bool,
     ) -> MailboxResult:
         try:
             password = self._profile_password(access)
@@ -496,6 +502,13 @@ class InboxService:
                 if (folder.id == "inbox" or include_sent) and folder.role != "sent":
                     refresh_status += self._refresh_sent(
                         inbox, access.account, folders, progress
+                    )
+                if include_custom_folders:
+                    custom_folders = tuple(
+                        item for item in folders if item.role == "mail" and item.id != folder.id
+                    )
+                    refresh_status += self._refresh_custom_folders(
+                        inbox, access.account, custom_folders, progress
                     )
                 self._check_connected_work()
                 credential_warning = ""
@@ -532,6 +545,27 @@ class InboxService:
         downloaded = self._download(inbox, account, sent[0], progress)
         noun = "message" if downloaded == 1 else "messages"
         return f" Downloaded {downloaded} {noun} from Gmail Sent."
+
+    def _refresh_custom_folders(
+        self,
+        inbox: GmailInbox,
+        account: str,
+        folders: tuple[Folder, ...],
+        progress: Callable[[str], None],
+    ) -> str:
+        if not folders:
+            return ""
+        failed = []
+        for folder in folders:
+            try:
+                self._download(inbox, account, folder, progress)
+            except RefreshError:
+                self._check_connected_work()
+                failed.append(f"“{folder.name}”")
+        status = f" Synced {len(folders) - len(failed)} of {len(folders)} custom Gmail folders."
+        if failed:
+            status += f" Could not sync {', '.join(failed)}."
+        return status
 
     def create_folder(self, account: str, name: str) -> Future[MailboxResult]:
         return self._network.submit(self._create_folder, Access(account), name)
