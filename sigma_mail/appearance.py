@@ -1,15 +1,85 @@
 """Shared styling for the mailbox, composer and dialogs."""
 
-from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
 from PyQt6.QtGui import QColor, QFont, QPalette
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QComboBox,
     QListWidget,
+    QMenu,
+    QToolButton,
     QTreeWidget,
     QWidget,
 )
+
+
+class KeyboardActivation(QObject):
+    """Activate the focused control with Enter before a dialog default can run."""
+
+    def eventFilter(self, widget: QObject, event: QEvent) -> bool:
+        kind = event.type()
+        if kind not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            return False
+        if event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            return self._tab_from_popup(event)
+        if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return False
+        if event.modifiers() not in (
+            Qt.KeyboardModifier.NoModifier,
+            Qt.KeyboardModifier.KeypadModifier,
+        ):
+            return False
+        button = isinstance(widget, QAbstractButton)
+        combo = (
+            isinstance(widget, QComboBox)
+            and not widget.isEditable()
+            and not widget.view().isVisible()
+        )
+        if not (button or combo) or not widget.hasFocus() or not widget.isEnabled():
+            return False
+        if kind == QEvent.Type.KeyPress and not event.isAutoRepeat():
+            if combo:
+                widget.showPopup()
+            elif isinstance(widget, QToolButton) and widget.menu() is not None:
+                widget.menu().popup(widget.mapToGlobal(QPoint(0, widget.height())))
+            else:
+                widget.click()
+        event.accept()
+        return True
+
+    @staticmethod
+    def _tab_from_popup(event) -> bool:
+        if event.modifiers() not in (
+            Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier
+        ):
+            return False
+        popup = QApplication.activePopupWidget()
+        if popup is None:
+            return False
+        owner = popup.parentWidget()
+        if not isinstance(owner, (QComboBox, QToolButton)):
+            return False
+        if isinstance(owner, QToolButton) and (
+            not isinstance(popup, QMenu) or owner.menu() is not popup
+        ):
+            return False
+        if event.type() == QEvent.Type.KeyPress:
+            forward = (
+                event.key() == Qt.Key.Key_Tab
+                and event.modifiers() != Qt.KeyboardModifier.ShiftModifier
+            )
+            if isinstance(owner, QComboBox):
+                row = owner.view().currentIndex().row()
+                owner.hidePopup()
+                if row >= 0:
+                    owner.setCurrentIndex(row)
+            else:
+                popup.hide()
+            owner.setFocus()
+            owner.focusNextPrevChild(forward)
+        event.accept()
+        return True
 
 
 class ClickCursor(QObject):
@@ -83,6 +153,7 @@ def apply_appearance(app: QApplication) -> None:
     app.setPalette(palette)
     app.setStyleSheet(STYLESHEET)
     app.installEventFilter(ClickCursor(app))
+    app.installEventFilter(KeyboardActivation(app))
 
 
 STYLESHEET = """
