@@ -86,6 +86,29 @@ class FolderItemDelegate(QStyledItemDelegate):
         return QSize(1, base_height + max(0, bounds.height() - line_height))
 
 
+class MessageList(QTreeWidget):
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            self._select_current_row()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._select_current_row()
+        super().keyPressEvent(event)
+
+    def _select_current_row(self) -> None:
+        if self.selectedItems():
+            return
+        item = self.currentItem() or self.topLevelItem(0)
+        if item is not None:
+            self.setCurrentItem(
+                item, 0,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+
+
 class MailboxWindow(QMainWindow):
     folder_selected = pyqtSignal(object)
     message_selected = pyqtSignal(object)
@@ -122,7 +145,7 @@ class MailboxWindow(QMainWindow):
         self.folders.setItemDelegate(FolderItemDelegate(self.folders))
         self.folders.currentItemChanged.connect(self._folder_changed)
 
-        self.messages = QTreeWidget()
+        self.messages = MessageList()
         self.messages.setAccessibleName("Messages")
         self.messages.setHeaderLabels(["Sender / status", "Subject", "Date"])
         self.messages.setRootIsDecorated(False)
@@ -145,7 +168,7 @@ class MailboxWindow(QMainWindow):
             2, QHeaderView.ResizeMode.ResizeToContents
         )
         self.messages.currentItemChanged.connect(self._message_changed)
-        self.messages.itemDoubleClicked.connect(
+        self.messages.itemActivated.connect(
             lambda item, column: self.edit_draft_requested.emit()
         )
 
@@ -173,9 +196,9 @@ class MailboxWindow(QMainWindow):
         self.body.document().setDocumentMargin(11)
 
         self._add_actions()
-        new_folder_button = self._action_button(self.new_folder_action)
+        self.new_folder_button = self._action_button(self.new_folder_action)
         folder_pane = self._pane(
-            "Folders", self.folders, heading_control=new_folder_button
+            "Folders", self.folders, heading_control=self.new_folder_button
         )
         message_pane = self._pane("Messages", self.list_state, self.messages)
         reading_actions = self._reading_controls()
@@ -239,31 +262,38 @@ class MailboxWindow(QMainWindow):
         self.spam_status = self._plain_label("")
         self.statusBar().addPermanentWidget(self.spam_status)
         self.spam_status.hide()
-        QWidget.setTabOrder(self.folders, self.messages)
-        whitelist_button = () if demo else (self.whitelist_sender_button,)
-        reading_tab_order = (
+        self._set_tab_order()
+        self.show_no_selection()
+        self.show_simulation(False)
+
+    def _set_tab_order(self) -> None:
+        toolbar = self.findChild(QToolBar)
+        toolbar_buttons = [toolbar.widgetForAction(action) for action in toolbar.actions()]
+        for button in toolbar_buttons:
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        search_mode = () if self._demo else (self.search_mode,)
+        cancel_search = () if self._demo else (self.cancel_search_button,)
+        simulation = (self.simulation,) if self._demo else ()
+        whitelist_button = () if self._demo else (self.whitelist_sender_button,)
+        tab_order = (
+            *toolbar_buttons,
+            *search_mode,
+            self.search_input,
+            self.search_button,
+            *cancel_search,
+            self.clear_search_button,
+            *simulation,
+            self.new_folder_button,
+            self.folders,
             self.messages,
             *whitelist_button,
             self.body,
             *self.message_action_buttons,
             self.open_draft_button,
             *self.spam_action_buttons,
-            self.search_input,
         )
-        for first, second in zip(reading_tab_order, reading_tab_order[1:]):
+        for first, second in zip(tab_order, tab_order[1:]):
             QWidget.setTabOrder(first, second)
-        QWidget.setTabOrder(self.search_input, self.search_button)
-        if demo:
-            QWidget.setTabOrder(self.search_button, self.clear_search_button)
-        else:
-            QWidget.setTabOrder(self.search_mode, self.search_input)
-            QWidget.setTabOrder(self.search_button, self.cancel_search_button)
-            QWidget.setTabOrder(self.cancel_search_button, self.clear_search_button)
-        QWidget.setTabOrder(self.clear_search_button, self.simulation)
-        QWidget.setTabOrder(self.simulation, new_folder_button)
-        QWidget.setTabOrder(new_folder_button, self.folders)
-        self.show_no_selection()
-        self.show_simulation(False)
 
     def _add_actions(self) -> None:
         toolbar = QToolBar("Mail actions")
@@ -573,6 +603,12 @@ class MailboxWindow(QMainWindow):
         button.setMenu(menu)
         toolbar.addWidget(button)
         return disconnect, remove
+
+    def add_whitelist_action(self) -> QAction:
+        toolbar = self.findChild(QToolBar)
+        action = toolbar.addAction("Sender whitelist")
+        self._set_tab_order()
+        return action
 
     def show_connection(self, online: bool, account: str) -> None:
         state = "Gmail online" if online else "Offline"

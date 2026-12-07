@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QLineEdit,
-    QToolBar,
 )
 
 from .composer import ComposerWindow
@@ -63,6 +62,7 @@ class InboxController(QObject):
         self._messages: dict[str, MessageSummary] = {}
         self._editors: dict[str, LocalDraftController] = {}
         self._selected_draft: Draft | None = None
+        self._open_draft_on_load = False
         self._selected_content: AvailableContent | None = None
         self._waiting_for_editor: str | None = None
         self._body_request = 0
@@ -92,8 +92,7 @@ class InboxController(QObject):
         self._disconnect, self._remove_account = window.add_account_actions()
         self._disconnect.triggered.connect(self.disconnect_account)
         self._remove_account.triggered.connect(self.remove_account)
-        toolbar = window.findChild(QToolBar)
-        toolbar.addAction("Sender whitelist").triggered.connect(self.manage_whitelist)
+        window.add_whitelist_action().triggered.connect(self.manage_whitelist)
         window.whitelist_sender_button.clicked.connect(self.whitelist_selected_sender)
         window.mark_spam_action.triggered.connect(lambda: self.correct_spam(True))
         window.mark_not_spam_action.triggered.connect(lambda: self.correct_spam(False))
@@ -818,6 +817,7 @@ class InboxController(QObject):
         self._body_request += 1
         request = self._body_request
         self._selected_draft = None
+        self._open_draft_on_load = False
         self._selected_content = None
         items = self._window.messages.selectedItems()
         can_correct_spam = bool(self._selected_incoming_messages())
@@ -944,6 +944,8 @@ class InboxController(QObject):
     ) -> None:
         if self._closing or request != self._body_request:
             return
+        open_on_load = self._open_draft_on_load
+        self._open_draft_on_load = False
         item = self._window.messages.selectedItems()[0]
         summary = self._messages[item.data(0, Qt.ItemDataRole.UserRole)]
         try:
@@ -966,6 +968,8 @@ class InboxController(QObject):
                     else "Awaiting confirmation in Gmail Sent."
                 )
                 self._window.show_content_status(f"Gmail accepted the submission. {sent_status}")
+            if open_on_load and summary.is_draft:
+                self.open_selected_draft()
             return
         result = draft or MissingContent("The draft is missing from local storage.")
         self._window.show_message(summary, result)
@@ -988,6 +992,10 @@ class InboxController(QObject):
             self._open_editor(
                 self._selected_draft, saved=True, blocked=summary.submission_locked
             )
+            return
+        ids = self._selected_ids()
+        if len(ids) == 1 and self._messages[ids[0]].is_draft:
+            self._open_draft_on_load = True
 
     def _open_editor(self, draft: Draft, *, saved: bool, blocked: bool = False) -> None:
         editor = self._editors.get(draft.id)
