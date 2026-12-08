@@ -1,3 +1,4 @@
+import imaplib
 import os
 import unittest
 from contextlib import closing, nullcontext
@@ -8,9 +9,9 @@ from threading import Event
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QDialogButtonBox
 
-from sigma_mail.gmail_imap import Access, CREDENTIAL_SERVICE, CredentialStore, InboxScan
+from sigma_mail.gmail_imap import Access, CREDENTIAL_SERVICE, CredentialStore, GmailInbox, InboxScan
 from sigma_mail.inbox_cache import CachedMessage, InboxCache
 from sigma_mail.inbox_controller import InboxController
 from sigma_mail.inbox_service import InboxService
@@ -210,6 +211,73 @@ class AccountControlsChecks(unittest.TestCase):
             wait_for(lambda: window.demo_status.text() == "Offline"
                      and controller._connect.isEnabled())
             self.assertFalse(controller._remove_account.isEnabled())
+            window.close()
+
+    def test_rejected_gmail_sign_in_stays_open_and_can_be_retried(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        allow_sync = Event()
+
+        def list_folders():
+            allow_sync.wait(5)
+            return ()
+
+        adapter = GmailInbox()
+        adapter._session = Mock()
+        adapter._session.login.side_effect = [imaplib.IMAP4.error("LOGIN failed"), None]
+        gmail = Mock()
+        gmail.authenticate.side_effect = adapter.authenticate
+        gmail.list_folders.side_effect = list_folders
+        gmail.scan.return_value = InboxScan(1, ())
+        gmail.batches.return_value = []
+
+        def wait_for(condition):
+            until = monotonic() + 5
+            while monotonic() < until:
+                app.processEvents()
+                if condition():
+                    return
+                sleep(0.01)
+            self.fail("Gmail sign-in did not reach the expected state.")
+
+        with closing(InboxService(self.path, connect=lambda: nullcontext(gmail))) as service:
+            window = MailboxWindow(demo=False)
+            controller = InboxController(service, window)
+            controller._network_info = None
+            controller.start()
+            wait_for(controller._connect.isEnabled)
+            controller.connect_account()
+            dialog = controller._sign_in_dialog
+            ok = dialog.buttons.button(QDialogButtonBox.StandardButton.Ok)
+            dialog.email.setText(self.account)
+            dialog.remember.setChecked(True)
+            ok.click()
+            self.assertIn("Enter a Gmail app password", dialog.feedback.text())
+            gmail.authenticate.assert_not_called()
+
+            dialog.password.setText("wrong password")
+            ok.click()
+            wait_for(lambda: "Gmail rejected the sign-in" in dialog.feedback.text())
+            self.assertTrue(dialog.isVisible())
+            self.assertTrue(ok.isEnabled())
+            self.assertEqual(dialog.email.text(), self.account)
+            self.assertEqual(dialog.password.text(), "")
+            self.assertTrue(dialog.remember.isChecked())
+            self.vault.set_password.assert_not_called()
+
+            try:
+                dialog.password.setText("valid app password")
+                ok.click()
+                wait_for(lambda: controller._sign_in_dialog is None)
+                self.assertTrue(controller._refreshing)
+            finally:
+                allow_sync.set()
+            wait_for(controller._connect.isEnabled)
+            self.assertTrue(window.demo_status.text().startswith("Gmail online"))
+            adapter._session.login.assert_called_with(self.account, "validapppassword")
+            self.vault.set_password.assert_called_once_with(
+                CREDENTIAL_SERVICE, self.account, "validapppassword"
+            )
             window.close()
 
     def test_reading_pane_shows_only_relevant_content_warnings(self):

@@ -1,22 +1,18 @@
 """Present the Gmail mailbox on the GUI thread using committed cache results."""
 
+from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Literal
 
 from PyQt6.QtCore import QObject, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtNetwork import QNetworkInformation
-from PyQt6.QtWidgets import (
-    QCheckBox,
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
-    QLineEdit,
-)
+from PyQt6.QtWidgets import QDialog
 
 from .composer import ComposerWindow
 from .composer_controller import prepare_draft
 from .gmail_imap import Access
+from .gmail_sign_in_dialog import GmailSignInDialog
 from .gmail_smtp import UNCERTAIN_MESSAGE
 from .inbox_cache import InboxSnapshot, remote_folder_id
 from .inbox_service import InboxService, MailboxResult
@@ -32,7 +28,7 @@ from .models import (
 )
 from .template_controller import TemplateController
 from .search_worker import SearchOutcome
-from .validation import parse_recipients, recipient_keys
+from .validation import recipient_keys
 from .whitelist_dialog import WhitelistDialog
 from .widgets import MailboxWindow
 
@@ -42,6 +38,7 @@ class InboxController(QObject):
     body_ready = pyqtSignal(int, object)
     draft_ready = pyqtSignal(int, object)
     refresh_ready = pyqtSignal(object)
+    sign_in_authenticated = pyqtSignal()
     progress = pyqtSignal(str)
     spam_progress = pyqtSignal(str)
     classification_ready = pyqtSignal(object)
@@ -74,6 +71,7 @@ class InboxController(QObject):
         self._status_after_load = ""
         self._try_saved_sign_in = False
         self._prompt_after_load = False
+        self._sign_in_dialog: GmailSignInDialog | None = None
         self._classifying = False
         self._classify_again = False
         self._whitelist_addresses: tuple[str, ...] | None = None
@@ -127,6 +125,7 @@ class InboxController(QObject):
         self.body_ready.connect(self._show_body, queued)
         self.draft_ready.connect(self._show_draft, queued)
         self.refresh_ready.connect(self._refresh_finished, queued)
+        self.sign_in_authenticated.connect(self._sign_in_succeeded, queued)
         self.progress.connect(self._show_progress, queued)
         self.spam_progress.connect(self._show_spam_progress, queued)
         self.classification_ready.connect(self._classification_finished, queued)
@@ -290,7 +289,7 @@ class InboxController(QObject):
         self._update_whitelist_controls()
 
     def connect_account(self) -> None:
-        if self._refreshing or self._closing or self._account_action:
+        if self._refreshing or self._closing or self._account_action or self._sign_in_dialog:
             return
         if self._account:
             self._start_refresh(
@@ -368,48 +367,33 @@ class InboxController(QObject):
         self._update_connection_status()
         self.start()
 
-    def _prompt_for_app_password(self) -> None:
-        if self._refreshing or self._closing or self._account_action:
+    def _prompt_for_app_password(self, feedback: str = "") -> None:
+        if self._refreshing or self._closing or self._account_action or self._sign_in_dialog:
             return
-        dialog = QDialog(self._window)
-        dialog.setWindowTitle("Connect to Gmail")
-        form = QFormLayout(dialog)
-        form.setContentsMargins(16, 16, 16, 16)
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(8)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        email = QLineEdit(self._account)
-        email.setReadOnly(bool(self._account))
-        password = QLineEdit()
-        password.setEchoMode(QLineEdit.EchoMode.Password)
-        remember = QCheckBox("Remember in Windows Credential Locker")
-        form.addRow("Gmail test account", email)
-        form.addRow("Gmail app password", password)
-        form.addRow(remember)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        dialog = GmailSignInDialog(self._account, self._window)
+        self._sign_in_dialog = dialog
+        dialog.sign_in_requested.connect(self._submit_sign_in)
+        dialog.finished.connect(self._sign_in_closed)
+        if feedback:
+            dialog.show_failure(feedback)
+        dialog.open()
+
+    def _submit_sign_in(self, access: Access) -> None:
+        self._start_refresh(
+            access, include_custom_folders=True, on_authenticated=self.sign_in_authenticated.emit
         )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if self._account:
-            password.setFocus()
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        address = email.text().strip().lower()
-        secret = password.text().replace(" ", "")
-        save = remember.isChecked()
-        password.clear()
-        dialog.deleteLater()
-        if not accepted:
-            return
-        try:
-            valid = parse_recipients(address) == (address,)
-        except ValueError:
-            valid = False
-        if not valid or not secret or not secret.isascii() or not secret.isalnum():
-            self._window.show_action_status("Enter a Gmail address and app password.")
-            return
-        self._start_refresh(Access(address, secret, save), include_custom_folders=True)
+
+    def _sign_in_succeeded(self) -> None:
+        if self._sign_in_dialog is not None and not self._closing:
+            self._sign_in_dialog.accept()
+
+    def _sign_in_closed(self, result: int) -> None:
+        dialog = self._sign_in_dialog
+        self._sign_in_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
+        if result == QDialog.DialogCode.Rejected and self._refreshing:
+            self.disconnect_account()
 
     def refresh(self) -> None:
         if self._account and not self._manually_disconnected:
@@ -424,6 +408,7 @@ class InboxController(QObject):
         try_saved_sign_in: bool = False,
         include_sent: bool = False,
         include_custom_folders: bool = False,
+        on_authenticated: Callable[[], None] | None = None,
     ) -> None:
         if self._refreshing or self._closing or self._account_action:
             return
@@ -436,6 +421,7 @@ class InboxController(QObject):
             folder_id,
             include_sent=include_sent,
             include_custom_folders=include_custom_folders,
+            on_authenticated=on_authenticated,
         )
         future.add_done_callback(self.refresh_ready.emit)
 
@@ -699,6 +685,8 @@ class InboxController(QObject):
         self._update_connection_status()
         self._prompt_after_load = self._try_saved_sign_in and result.needs_app_password
         self._try_saved_sign_in = False
+        if self._sign_in_dialog is not None:
+            self._sign_in_dialog.show_failure(result.message)
         self._status_after_load = result.message
         self.start()
         if result.refreshed:
@@ -725,15 +713,16 @@ class InboxController(QObject):
             bool(self._account) and not self._manually_disconnected
         )
         self._update_account_actions()
-        if self._status_after_load:
-            self._window.show_action_status(self._status_after_load)
-            self._status_after_load = ""
+        status = self._status_after_load
+        self._status_after_load = ""
+        if status:
+            self._window.show_action_status(status)
         elif not self._account:
             self._window.show_action_status("Connect to Gmail to download your Inbox.")
         self._update_folder_actions()
         if self._prompt_after_load:
             self._prompt_after_load = False
-            QTimer.singleShot(0, self._prompt_for_app_password)
+            QTimer.singleShot(0, lambda: self._prompt_for_app_password(status))
 
     def _render_folders(self) -> None:
         needs_review = Folder("review", "Needs review")
@@ -789,9 +778,14 @@ class InboxController(QObject):
             if folder_id == "spam":
                 return tuple(mail for mail in incoming if mail.id in spam)
             if folder_id == "review":
-                return tuple(mail for mail in incoming if mail.id not in classified)
+                return tuple(
+                    mail for mail in incoming
+                    if mail.id not in classified and not self._is_pending_inbox_message(mail)
+                )
             return tuple(
-                mail for mail in incoming if mail.id in classified and mail.id not in spam
+                mail for mail in incoming
+                if mail.id not in spam
+                and (mail.id in classified or self._is_pending_inbox_message(mail))
             )
         if folder_id == "drafts":
             return self._snapshot.drafts
@@ -801,6 +795,14 @@ class InboxController(QObject):
         if self._online and folder is not None and folder.provider_present:
             return tuple(message for message in messages if message.provider_present)
         return messages
+
+    def _is_pending_inbox_message(self, message: MessageSummary) -> bool:
+        return (
+            self._classifying
+            and message.provider_present
+            and message.id not in self._snapshot.classified_ids
+            and remote_folder_id(message.id) == self._inbox.id
+        )
 
     def _render_messages(self, *, keep_selection: bool) -> None:
         if self._search_view is None:
@@ -939,6 +941,8 @@ class InboxController(QObject):
                 if message.provider_present
                 else "Downloaded from Gmail Spam."
             )
+        elif self._is_pending_inbox_message(message):
+            source_notice = "Spam check pending."
         self._window.show_message(
             message,
             result,

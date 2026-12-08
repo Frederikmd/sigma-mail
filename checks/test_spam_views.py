@@ -5,6 +5,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
 from PyQt6.QtCore import Qt
@@ -74,6 +76,62 @@ class SpamViewChecks(unittest.TestCase):
             item.data(Qt.ItemDataRole.UserRole): item.text()
             for item in (window.folders.item(row) for row in range(window.folders.count()))
         }
+
+    def test_inbox_is_readable_while_spam_check_is_pending(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        finish_check = Event()
+        custom = Folder("gmail:Work", "Work")
+        self.batches[custom.id] = [(1, self.message("gmail:Work:2:1", "105", "Work mail"))]
+        self.gmail.list_folders.return_value = (self.junk, custom)
+
+        def predict(bodies, **_):
+            finish_check.wait(5)
+            return [body.startswith("Spam") for body in bodies]
+
+        def wait_for(condition):
+            until = monotonic() + 5
+            while monotonic() < until:
+                app.processEvents()
+                if condition():
+                    return
+                sleep(0.01)
+            self.fail("The mailbox did not show the expected pending or classified messages.")
+
+        with (
+            closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service,
+            patch("sigma_mail.inbox_service.predict", side_effect=predict),
+        ):
+            window = MailboxWindow(demo=False)
+            self.addCleanup(window.deleteLater)
+            controller = InboxController(service, window)
+            controller._network_info = None
+            controller._start_refresh(self.access, include_custom_folders=True)
+            try:
+                wait_for(lambda: window.messages.topLevelItemCount() == 2)
+                self.assertEqual(controller._selected_ids(), ())
+                self.assertEqual({mail.id for mail in controller._folder_messages("inbox")}, {"1:1", "1:2"})
+                folders = self.folders(window)
+                self.assertEqual(folders["review"], "Needs review (2; 2 unread)")
+                self.assertEqual(folders[custom.id], "Work (1; 1 unread)")
+                (ham,) = window.messages.findItems("Ham from Inbox", Qt.MatchFlag.MatchExactly, 1)
+                window.messages.setCurrentItem(ham)
+                wait_for(lambda: window.body.toPlainText() == "Ham from Inbox")
+                self.assertEqual(window.content_state.text(), "Spam check pending.")
+            finally:
+                finish_check.set()
+
+            wait_for(lambda: self.folders(window).get("spam") == "Spam (2; 2 unread)")
+            self.assertEqual({mail.id for mail in controller._folder_messages("inbox")}, {
+                "1:2", f"{self.junk.id}:2:3",
+            })
+            self.assertEqual({mail.id for mail in controller._folder_messages("spam")}, {
+                "1:1", f"{self.junk.id}:2:4",
+            })
+            self.assertEqual(controller._selected_ids(), ("1:2",))
+            self.assertNotIn("review", self.folders(window))
+            self.gmail.move.assert_not_called()
+            window.close()
 
     def test_inbox_and_spam_use_local_decisions_from_both_sources(self):
         with closing(InboxService(self.path, connect=lambda: nullcontext(self.gmail))) as service:
