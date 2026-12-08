@@ -382,11 +382,13 @@ class InboxService:
         *,
         include_sent: bool = False,
         include_custom_folders: bool = False,
+        on_authenticated: Callable[[], None] | None = None,
     ) -> Future[MailboxResult]:
         self._cancelled.clear()
         return self._network.submit(
             self._refresh, access, progress, folder_id,
             include_sent=include_sent, include_custom_folders=include_custom_folders,
+            on_authenticated=on_authenticated,
         )
 
     def _password_for(self, access: Access) -> str:
@@ -470,6 +472,7 @@ class InboxService:
         *,
         include_sent: bool,
         include_custom_folders: bool,
+        on_authenticated: Callable[[], None] | None,
     ) -> MailboxResult:
         try:
             password = self._profile_password(access)
@@ -477,6 +480,8 @@ class InboxService:
                 return MailboxResult("Refresh cancelled.", online=False)
             with self._connect() as inbox:
                 self._authenticate(inbox, access.account, password)
+                if on_authenticated is not None:
+                    on_authenticated()
                 folders = inbox.list_folders()
                 available = {folder.id: folder for folder in folders}
                 folder = available.get(folder_id, Folder("inbox", "Inbox"))
