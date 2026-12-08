@@ -736,6 +736,18 @@ class InboxCache:
             self._write_draft(draft)
         return DraftSaved(draft.id)
 
+    def delete_draft(self, draft: Draft) -> None:
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._require_unlocked(draft.id)
+            if self.read_draft(draft.id) != draft:
+                raise DraftConflict("The saved draft has changed or is already gone.")
+            self._db.execute("DELETE FROM drafts WHERE id = ?", (draft.id,))
+            self._db.execute(
+                "DELETE FROM submissions WHERE draft_id = ? AND state = 'failed'",
+                (draft.id,),
+            )
+
     def save_for_send(self, draft: Draft, previous: Draft | None) -> None:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
