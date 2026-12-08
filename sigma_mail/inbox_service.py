@@ -222,6 +222,18 @@ class InboxService:
 
         return self._storage.submit(save)
 
+    def delete_draft(self, draft: Draft) -> Future[StorageFailure | None]:
+        def delete() -> StorageFailure | None:
+            try:
+                self._cache().delete_draft(draft)
+            except DraftConflict as error:
+                return StorageFailure(str(error))
+            except (OSError, sqlite3.Error, ValueError):
+                return StorageFailure("Could not delete the draft from local storage.")
+            return None
+
+        return self._storage.submit(delete)
+
     def send_draft(
         self, draft: Draft, previous: Draft | None
     ) -> Future[SendResult | FieldError]:

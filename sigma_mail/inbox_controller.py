@@ -37,6 +37,7 @@ class InboxController(QObject):
     snapshot_ready = pyqtSignal(object)
     body_ready = pyqtSignal(int, object)
     draft_ready = pyqtSignal(int, object)
+    draft_deleted = pyqtSignal(object)
     refresh_ready = pyqtSignal(object)
     sign_in_authenticated = pyqtSignal()
     progress = pyqtSignal(str)
@@ -59,6 +60,7 @@ class InboxController(QObject):
         self._messages: dict[str, MessageSummary] = {}
         self._editors: dict[str, LocalDraftController] = {}
         self._selected_draft: Draft | None = None
+        self._deleting_draft_id: str | None = None
         self._open_draft_on_load = False
         self._selected_content: AvailableContent | None = None
         self._waiting_for_editor: str | None = None
@@ -110,6 +112,7 @@ class InboxController(QObject):
             lambda: self._templates.manage(window)
         )
         window.edit_draft_requested.connect(self.open_selected_draft)
+        window.delete_draft_requested.connect(self.delete_selected_draft)
         window.reply_requested.connect(lambda: self._compose_from_selection("reply"))
         window.forward_requested.connect(
             lambda: self._compose_from_selection("forward")
@@ -124,6 +127,7 @@ class InboxController(QObject):
         self.snapshot_ready.connect(self._show_snapshot, queued)
         self.body_ready.connect(self._show_body, queued)
         self.draft_ready.connect(self._show_draft, queued)
+        self.draft_deleted.connect(self._draft_deletion_finished, queued)
         self.refresh_ready.connect(self._refresh_finished, queued)
         self.sign_in_authenticated.connect(self._sign_in_succeeded, queued)
         self.progress.connect(self._show_progress, queued)
@@ -970,6 +974,13 @@ class InboxController(QObject):
             if not summary.is_draft:
                 self._selected_content = content
             self._window.show_message(summary, content)
+            if summary.is_draft:
+                self._window.edit_draft_action.setEnabled(
+                    draft.id != self._deleting_draft_id
+                )
+                self._window.delete_draft_action.setEnabled(
+                    not summary.submission_locked and self._deleting_draft_id is None
+                )
             if summary.submission_locked:
                 self._window.show_content_status(UNCERTAIN_MESSAGE)
             elif not summary.is_draft:
@@ -998,15 +1009,54 @@ class InboxController(QObject):
         self._open_editor(prepare_draft(self._account, mode, content), saved=False)
 
     def open_selected_draft(self) -> None:
+        ids = self._selected_ids()
+        if len(ids) != 1 or ids[0] == self._deleting_draft_id:
+            return
+        summary = self._messages[ids[0]]
+        if not summary.is_draft:
+            return
         if self._selected_draft is not None:
-            summary = self._messages[self._selected_draft.id]
             self._open_editor(
                 self._selected_draft, saved=True, blocked=summary.submission_locked
             )
-            return
-        ids = self._selected_ids()
-        if len(ids) == 1 and self._messages[ids[0]].is_draft:
+        else:
             self._open_draft_on_load = True
+
+    def delete_selected_draft(self) -> None:
+        draft = self._selected_draft
+        if (
+            draft is None or self._deleting_draft_id is not None
+            or self._closing or self._account_action
+        ):
+            return
+        if self._messages[draft.id].submission_locked:
+            return
+        if draft.id in self._editors:
+            self._window.show_action_status("Close the draft editor before deleting this draft.")
+            return
+        if not self._window.confirm_draft_deletion(draft.subject):
+            return
+        self._deleting_draft_id = draft.id
+        self._window.edit_draft_action.setEnabled(False)
+        self._window.delete_draft_action.setEnabled(False)
+        self._service.delete_draft(draft).add_done_callback(self.draft_deleted.emit)
+
+    def _draft_deletion_finished(self, future: Future[StorageFailure | None]) -> None:
+        draft_id = self._deleting_draft_id
+        self._deleting_draft_id = None
+        if self._closing or self._account_action:
+            return
+        try:
+            failure = future.result()
+        except Exception:
+            failure = StorageFailure("Could not delete the draft from local storage.")
+        if failure is None:
+            if self._selected_draft is not None and self._selected_draft.id == draft_id:
+                self._selected_draft = None
+            self._window.show_action_status("Draft deleted from this device.")
+        else:
+            self._window.show_action_status(f"Draft not deleted. {failure.reason}")
+        self.start()
 
     def _open_editor(self, draft: Draft, *, saved: bool, blocked: bool = False) -> None:
         editor = self._editors.get(draft.id)

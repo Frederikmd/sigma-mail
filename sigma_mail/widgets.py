@@ -116,6 +116,7 @@ class MailboxWindow(QMainWindow):
     reply_requested = pyqtSignal()
     forward_requested = pyqtSignal()
     edit_draft_requested = pyqtSignal()
+    delete_draft_requested = pyqtSignal()
     search_requested = pyqtSignal(str)
     clear_search_requested = pyqtSignal()
     cancel_search_requested = pyqtSignal()
@@ -275,6 +276,7 @@ class MailboxWindow(QMainWindow):
         cancel_search = () if self._demo else (self.cancel_search_button,)
         simulation = (self.simulation,) if self._demo else ()
         whitelist_button = () if self._demo else (self.whitelist_sender_button,)
+        delete_draft_button = () if self._demo else (self.delete_draft_button,)
         tab_order = (
             *toolbar_buttons,
             *search_mode,
@@ -290,6 +292,7 @@ class MailboxWindow(QMainWindow):
             self.body,
             *self.message_action_buttons,
             self.open_draft_button,
+            *delete_draft_button,
             *self.spam_action_buttons,
         )
         for first, second in zip(tab_order, tab_order[1:]):
@@ -325,6 +328,11 @@ class MailboxWindow(QMainWindow):
         self.edit_draft_action.triggered.connect(
             lambda: self.edit_draft_requested.emit()
         )
+        if not self._demo:
+            self.delete_draft_action = QAction("Delete draft", self)
+            self.delete_draft_action.triggered.connect(
+                lambda: self.delete_draft_requested.emit()
+            )
         self.move_action = QAction("Move", self)
         self.move_action.triggered.connect(lambda: self.move_requested.emit())
         self.delete_action = QAction(
@@ -404,6 +412,9 @@ class MailboxWindow(QMainWindow):
         )
         self.open_draft_button = self._action_button(self.edit_draft_action)
         buttons = (*self.message_action_buttons, self.open_draft_button)
+        if not self._demo:
+            self.delete_draft_button = self._action_button(self.delete_draft_action)
+            buttons += (self.delete_draft_button,)
         self.spam_action_buttons = (
             ()
             if self._demo
@@ -463,6 +474,9 @@ class MailboxWindow(QMainWindow):
     def _show_draft_controls(self, is_draft: bool) -> None:
         self.edit_draft_action.setEnabled(is_draft)
         self.open_draft_button.setVisible(is_draft)
+        if not self._demo:
+            self.delete_draft_action.setEnabled(False)
+            self.delete_draft_button.setVisible(is_draft)
         for button in self.message_action_buttons:
             button.setVisible(not is_draft)
 
@@ -637,6 +651,20 @@ class MailboxWindow(QMainWindow):
         dialog.setEscapeButton(cancel)
         dialog.exec()
         return dialog.clickedButton() is remove
+
+    def confirm_draft_deletion(self, subject: str) -> bool:
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Delete draft")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"Delete “{subject or '(No subject)'}”?")
+        dialog.setInformativeText("This permanently deletes the draft from this device.")
+        delete = dialog.addButton("Delete draft", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        return dialog.clickedButton() is delete
 
     def choose_move_destination(
         self, folders: tuple[Folder, ...], current_folder_id: str | None
