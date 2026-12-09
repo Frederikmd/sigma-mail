@@ -65,6 +65,8 @@ class AccountControlsChecks(unittest.TestCase):
         self.seed_account(self.path, self.account)
         entered = Event()
         release = Event()
+        action_started = Event()
+        release_action = Event()
 
         def batches(*_):
             entered.set()
@@ -75,19 +77,35 @@ class AccountControlsChecks(unittest.TestCase):
         gmail.scan.return_value = InboxScan(1, ())
         gmail.list_folders.return_value = ()
         gmail.batches.side_effect = batches
-        with closing(InboxService(self.path, connect=lambda: nullcontext(gmail))) as service:
+        action_connection = Mock()
+
+        def create(name):
+            action_started.set()
+            if not release_action.wait(5):
+                self.fail("The active mailbox action did not finish in time.")
+            return (Folder(f"gmail:{name}", name),)
+
+        action_connection.create_folder.side_effect = create
+        connect = Mock(side_effect=[nullcontext(gmail), nullcontext(action_connection), nullcontext(gmail)])
+        with closing(InboxService(self.path, connect=connect)) as service:
             refresh = service.refresh(Access(self.account), lambda _: None)
             try:
                 self.assertTrue(entered.wait(5))
+                action = service.create_folder(self.account, "Work")
+                self.assertTrue(action_started.wait(5))
                 disconnected = service.disconnect()
+                release.set()
+                self.assertFalse(refresh.result(5).online)
                 self.assertFalse(disconnected.done())
             finally:
                 release.set()
+                release_action.set()
             disconnected.result(5)
-            self.assertFalse(refresh.result(5).online)
+            self.assertTrue(action.result(5).action_confirmed)
             rejected = service.create_folder(self.account, "Work").result(5)
             self.assertFalse(rejected.online)
             gmail.create_folder.assert_not_called()
+            action_connection.create_folder.assert_called_once_with("Work")
             self.assertEqual(service.read_draft("draft").result(5).body, "Offline draft")
             self.assertEqual(service.read_body("1:1").result(5).text, "Downloaded body")
             gmail.batches.side_effect = None
@@ -189,15 +207,16 @@ class AccountControlsChecks(unittest.TestCase):
             gmail.authenticate.assert_not_called()
             controller.connect_account()
             wait_for(lambda: window.demo_status.text() == f"Gmail online · {self.account}"
-                     and controller._disconnect.isEnabled())
-            gmail.list_folders.side_effect = OSError
+                     and controller._connect.isEnabled() and controller._disconnect.isEnabled())
+            gmail.scan.side_effect = OSError
             controller.refresh()
             wait_for(lambda: window.demo_status.text() == f"Offline · {self.account}"
                      and not controller._disconnect.isEnabled())
-            gmail.list_folders.side_effect = None
+            gmail.scan.side_effect = None
             wait_for(controller._connect.isEnabled)
             controller.connect_account()
-            wait_for(lambda: window.demo_status.text().startswith("Gmail online"))
+            wait_for(lambda: window.demo_status.text().startswith("Gmail online")
+                     and controller._connect.isEnabled())
             controller.disconnect_account()
             self.assertTrue(window.demo_status.text().startswith("Offline"))
             wait_for(controller._connect.isEnabled)

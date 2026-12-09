@@ -1,11 +1,13 @@
 """Save immutable composer snapshots through the SQLite worker."""
 
+from collections.abc import Callable
 from concurrent.futures import Future
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QMessageBox
 
+from .action_trace import ActionTrace, begin_action
 from .composer import ComposerWindow
 from .gmail_smtp import UNCERTAIN_MESSAGE
 from .inbox_service import InboxService
@@ -29,9 +31,12 @@ class LocalDraftController(QObject):
         saved: bool,
         blocked: bool = False,
         online: bool = True,
+        on_sent_reconciled: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(window)
         self._service = service
+        self._on_sent_reconciled = on_sent_reconciled
+        self._send_trace: ActionTrace | None = None
         self.window = window
         self._saved = saved
         self._baseline = draft
@@ -127,6 +132,7 @@ class LocalDraftController(QObject):
         self.window.set_fields_read_only(self._sending or self._blocked)
 
     def send(self) -> None:
+        trace = begin_action("send")
         if self._saving or self._sending or self._blocked or not self._online:
             return
         draft = self.window.current_draft(self._baseline)
@@ -137,16 +143,25 @@ class LocalDraftController(QObject):
             self.window.save_status.setText(
                 "Message not submitted. Correct the highlighted field."
             )
+            if trace is not None:
+                trace.mark("ui_completion", "outcome=invalid_recipient")
             return
         self._sending = True
         self._update_controls()
         self.window.save_status.setText("Submitting through Gmail…")
         previous = self._baseline if self._saved else None
-        self._service.send_draft(draft, previous).add_done_callback(
+        self._send_trace = trace
+        self._service.send_draft(
+            draft, previous, trace=trace, on_sent_reconciled=self._on_sent_reconciled,
+        ).add_done_callback(
             self._send_finished.emit
         )
 
     def _finish_send(self, future: Future[SendResult | FieldError]) -> None:
+        trace = self._send_trace
+        self._send_trace = None
+        if trace is not None:
+            trace.mark("ui_result")
         self._sending = False
         self.close_pending = False
         try:
@@ -160,6 +175,8 @@ class LocalDraftController(QObject):
                 "Message not submitted. Correct the highlighted field."
             )
             self.close_aborted.emit()
+            if trace is not None:
+                trace.mark("ui_completion", "outcome=invalid_recipient")
             return
         if result.saved_draft is not None:
             self._baseline = result.saved_draft
@@ -186,6 +203,9 @@ class LocalDraftController(QObject):
             self.window.close()
         else:
             self.close_aborted.emit()
+        if trace is not None:
+            outcome = result.submission.state if result.submission else "failed"
+            trace.mark("ui_completion", f"outcome={outcome}")
 
     def set_online(self, online: bool) -> None:
         self._online = online

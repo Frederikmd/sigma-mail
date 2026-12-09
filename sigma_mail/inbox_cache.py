@@ -21,6 +21,10 @@ from .models import (
 from .validation import recipient_keys
 
 
+OVERSIZED_BODY = "Body exceeds the 2 MiB download limit."
+PENDING_BODY = "Message body is waiting to download."
+
+
 @dataclass(frozen=True)
 class CachedMessage:
     summary: MessageSummary
@@ -303,38 +307,113 @@ class InboxCache:
                     ],
                 )
 
+    def trash_folder(self) -> Folder | None:
+        rows = self._db.execute(
+            "SELECT id, name FROM gmail_folders WHERE role = 'trash' AND present = 1"
+        ).fetchall()
+        return Folder(*rows[0], role="trash") if len(rows) == 1 else None
+
+    def reusable_uids(self, folder_id: str, uid_validity: int) -> dict[int, str]:
+        table, _, _, scope = self._mailbox_scope(folder_id)
+        folder_filter = " AND folder_id = ?" if scope else ""
+        rows = self._db.execute(
+            f"""
+            SELECT uid, json_extract(headers, '$.gmail_message_id') FROM {table}
+            WHERE uid_validity = ?{folder_filter}
+                AND (body IS NOT NULL OR missing_reason = ?)
+            """,
+            (uid_validity, *scope, OVERSIZED_BODY),
+        )
+        return {uid: identity for uid, identity in rows if identity}
+
+    def record_reused_messages(
+        self, folder_id: str, uid_validity: int, states: dict[int, GmailReadState]
+    ) -> None:
+        table, _, _, scope = self._mailbox_scope(folder_id)
+        folder_filter = " AND folder_id = ?" if scope else ""
+        with self._db:
+            self._db.executemany(
+                f"""
+                UPDATE {table}
+                SET headers = json_set(headers, '$.is_read', json(?)), present = 1
+                WHERE uid_validity = ? AND uid = ?{folder_filter}
+                    AND (present = 0 OR json_extract(headers, '$.is_read') IS NOT ?)
+                """,
+                (
+                    (json.dumps(state.is_read), uid_validity, uid, *scope, state.is_read)
+                    for uid, state in states.items()
+                ),
+            )
+            self._db.executemany(
+                "INSERT INTO scan_uids VALUES (?)", ((uid,) for uid in states)
+            )
+
+    def record_listed_messages(
+        self, folder_id: str, uid_validity: int, uids: tuple[int, ...]
+    ) -> None:
+        # A fresh UID list confirms membership for the same mailbox epoch.
+        # Keep the committed read flags when only membership needs rechecking.
+        table, _, _, scope = self._mailbox_scope(folder_id)
+        folder_filter = " AND folder_id = ?" if scope else ""
+        with self._db:
+            self._db.executemany(
+                f"""
+                UPDATE {table} SET present = 1
+                WHERE present = 0 AND uid_validity = ? AND uid = ?{folder_filter}
+                """,
+                ((uid_validity, uid, *scope) for uid in uids),
+            )
+            self._db.executemany("INSERT INTO scan_uids VALUES (?)", ((uid,) for uid in uids))
+
     def commit_batch(
         self,
         uid_validity: int,
         batch: list[tuple[int, CachedMessage]],
         folder_id: str = "inbox",
+        *,
+        preview: bool = False,
+        track_scan: bool = True,
+    ) -> None:
+        with self._db:
+            self._write_batch(uid_validity, batch, folder_id, preview=preview)
+            if not preview and track_scan:
+                self._db.executemany(
+                    "INSERT INTO scan_uids VALUES (?)", ((uid,) for uid, _ in batch)
+                )
+
+    def _write_batch(
+        self,
+        uid_validity: int,
+        batch: list[tuple[int, CachedMessage]],
+        folder_id: str,
+        *,
+        preview: bool = False,
     ) -> None:
         table, columns, placeholders, scope = self._mailbox_scope(folder_id)
-        with self._db:
-            for uid, message in batch:
-                headers = asdict(message.summary)
-                headers["date"] = message.summary.date.isoformat()
-                self._db.execute(
-                    f"""
-                    INSERT INTO {table} (
-                        {columns}uid_validity, uid, headers, body, missing_reason, present
-                    ) VALUES ({placeholders}?, ?, ?, ?, ?, 1)
-                    ON CONFLICT ({columns}uid_validity, uid) DO UPDATE SET
-                        headers = excluded.headers,
-                        body = COALESCE(excluded.body, {table}.body),
-                        missing_reason = excluded.missing_reason,
-                        present = 1
-                    """,
-                    (
-                        *scope,
-                        uid_validity,
-                        uid,
-                        json.dumps(headers),
-                        message.body,
-                        message.missing_reason,
-                    ),
-                )
-                self._db.execute("INSERT INTO scan_uids VALUES (?)", (uid,))
+        update = "DO NOTHING" if preview else f"""
+            DO UPDATE SET headers = excluded.headers,
+                body = COALESCE(excluded.body, {table}.body),
+                missing_reason = excluded.missing_reason, present = 1
+        """
+        for uid, message in batch:
+            headers = asdict(message.summary)
+            headers["date"] = message.summary.date.isoformat()
+            self._db.execute(
+                f"""
+                INSERT INTO {table} (
+                    {columns}uid_validity, uid, headers, body, missing_reason, present
+                ) VALUES ({placeholders}?, ?, ?, ?, ?, 1)
+                ON CONFLICT ({columns}uid_validity, uid) {update}
+                """,
+                (
+                    *scope,
+                    uid_validity,
+                    uid,
+                    json.dumps(headers),
+                    message.body,
+                    message.missing_reason,
+                ),
+            )
 
     def finish_scan(
         self,
@@ -393,14 +472,58 @@ class InboxCache:
                 if gmail_id:
                     self._confirm_sent(attempt_id, gmail_id)
 
-    def record_inbox_trash_moves(
-        self, uid_validity: int, uids: tuple[int, ...]
+    def save_move_memberships(
+        self,
+        source: Folder,
+        source_epoch: int,
+        destination: Folder,
+        destination_epoch: int,
+        copies: dict[int, tuple[int, GmailReadState]],
+        moved_uids: tuple[int, ...],
     ) -> None:
+        table, _, _, scope = self._mailbox_scope(source.id)
+        folder_filter = " AND folder_id = ?" if scope else ""
         with self._db:
+            batch = []
+            for source_uid, (destination_uid, state) in copies.items():
+                row = self._db.execute(
+                    f"""
+                    SELECT headers, body, missing_reason FROM {table}
+                    WHERE uid_validity = ? AND uid = ?{folder_filter}
+                    """,
+                    (source_epoch, source_uid, *scope),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Moved message is missing from the local cache.")
+                headers, body, reason = row
+                summary = self._summary(headers, 1)
+                if summary.gmail_message_id not in (None, state.gmail_message_id):
+                    raise ValueError("Moved message identity differs from the cache.")
+                destination_id = f"{destination_epoch}:{destination_uid}"
+                if destination.id != "inbox":
+                    destination_id = f"{destination.id}:{destination_id}"
+                copied = replace(
+                    summary, id=destination_id, is_read=state.is_read,
+                    gmail_message_id=state.gmail_message_id,
+                )
+                batch.append((destination_uid, CachedMessage(copied, body, reason)))
+            self._write_batch(destination_epoch, batch, destination.id)
             self._db.executemany(
-                "INSERT OR IGNORE INTO inbox_trash_moves VALUES (?, ?)",
-                [(uid_validity, uid) for uid in uids],
+                f"""
+                UPDATE {table}
+                SET present = 0, headers = json_set(headers, '$.gmail_message_id', ?)
+                WHERE uid_validity = ? AND uid = ?{folder_filter}
+                """,
+                (
+                    (copies[uid][1].gmail_message_id, source_epoch, uid, *scope)
+                    for uid in moved_uids
+                ),
             )
+            if source.id == "inbox" and destination.role == "trash":
+                self._db.executemany(
+                    "INSERT OR IGNORE INTO inbox_trash_moves VALUES (?, ?)",
+                    ((source_epoch, uid) for uid in moved_uids),
+                )
 
     @staticmethod
     def _mailbox_scope(folder_id: str) -> tuple[str, str, str, tuple[str, ...]]:
@@ -488,6 +611,18 @@ class InboxCache:
             )
         }
         copies = (*messages, *(mail for rows in by_folder.values() for mail in rows))
+        # A stale label row stays readable in the cache. Hide it in the label
+        # view when a current Gmail copy is known elsewhere.
+        current_ids = {
+            mail.gmail_message_id for mail in copies
+            if mail.provider_present and mail.gmail_message_id is not None
+        }
+        for folder in folders:
+            if folder.role == "mail":
+                by_folder[folder.id] = [
+                    mail for mail in by_folder[folder.id]
+                    if mail.provider_present or mail.gmail_message_id not in current_ids
+                ]
         spam_sources = {}
         classified_ids = set()
         for mail in copies:
@@ -575,19 +710,28 @@ class InboxCache:
 
     def classify_candidates(self) -> list[tuple[str, str, str]]:
         whitelist = set(self.whitelist())
-        known = {row[0] for row in self._db.execute("SELECT identity FROM spam_labels")}
+        seen = set()
         candidates = []
         rows = self._db.execute("""
-            SELECT headers, body FROM inbox WHERE present = 1
-            UNION ALL
-            SELECT m.headers, m.body
-            FROM folder_messages AS m JOIN gmail_folders AS f ON f.id = m.folder_id
-            WHERE m.present = 1 AND f.present = 1 AND f.role = 'junk'
+            WITH incoming AS (
+                SELECT headers, body FROM inbox WHERE present = 1
+                UNION ALL
+                SELECT m.headers, m.body FROM folder_messages AS m
+                JOIN gmail_folders AS f ON f.id = m.folder_id
+                WHERE m.present = 1 AND f.present = 1 AND f.role = 'junk'
+            )
+            SELECT headers, body FROM incoming
+            WHERE NOT EXISTS (
+                SELECT 1 FROM spam_labels AS label WHERE label.identity = COALESCE(
+                    NULLIF(json_extract(incoming.headers, '$.gmail_message_id'), ''),
+                    json_extract(incoming.headers, '$.id')
+                )
+            )
             """).fetchall()
         for headers, body in rows:
             mail = self._summary(headers, 1)
             key = mail.gmail_message_id or mail.id
-            if key in known:
+            if key in seen:
                 continue
             sender = self._sender_key(mail.sender)
             if sender in whitelist:
@@ -597,7 +741,7 @@ class InboxCache:
             else:
                 # Another mailbox copy may have the complete body.
                 continue
-            known.add(key)
+            seen.add(key)
         return candidates
 
     def save_model_results(self, results: list[tuple[str, str, bool]]) -> None:
