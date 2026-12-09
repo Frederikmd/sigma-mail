@@ -1,23 +1,25 @@
 import os
 import unittest
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
+from sigma_mail.action_trace import begin_action
 from sigma_mail.composer import ComposerWindow
 from sigma_mail.inbox_cache import InboxCache
 from sigma_mail.inbox_controller import InboxController
 from sigma_mail.inbox_service import InboxService
 from sigma_mail.local_draft_controller import LocalDraftController
 from sigma_mail.models import (
-    Draft, FieldError, MailTemplate, SendResult, StorageFailure, Submission,
+    Draft, FieldError, Folder, MailTemplate, SendResult, StorageFailure, Submission,
 )
 from sigma_mail.template_controller import TemplateController
 from sigma_mail.validation import validate_submission
@@ -28,6 +30,57 @@ class ComposerAndStorageChecks(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.path = Path(directory) / "mail.sqlite3"
+
+    def test_send_completes_after_recording_acceptance_while_sent_readback_waits(self):
+        account = "owner@example.org"
+        draft = Draft("draft", account, to="recipient@example.org", body="Private fixture body")
+        with closing(InboxCache(self.path)) as cache:
+            cache.begin_scan(account)
+
+        started = Event()
+        release = Event()
+        reconciled = Event()
+
+        def find_sent(*_):
+            started.set()
+            if not release.wait(5):
+                self.fail("Sent readback was not released.")
+            return "101"
+
+        inbox = Mock()
+        inbox.list_folders.return_value = (Folder("gmail:Sent", "Sent", role="sent"),)
+        inbox.find_sent.side_effect = find_sent
+        smtp = Mock()
+        smtp.mail.return_value = (250, b"accepted")
+        smtp.rcpt.return_value = (250, b"accepted")
+        smtp.docmd.return_value = (354, b"continue")
+        smtp.getreply.return_value = (250, b"accepted")
+        with (
+            closing(InboxService(self.path, connect=lambda: nullcontext(inbox))) as service,
+            patch.object(service, "_password_for", return_value="fixture-password"),
+            patch("sigma_mail.inbox_service.gmail_session", return_value=nullcontext(smtp)),
+            patch.dict(os.environ, {"SIGMA_MAIL_ACTION_TRACE": "1"}),
+            self.assertLogs("sigma_mail.action_trace", level="INFO") as logged,
+        ):
+            try:
+                trace = begin_action("send")
+                result = service.send_draft(draft, None, trace=trace, on_sent_reconciled=reconciled.set).result(3)
+                self.assertEqual(result.submission.state, "accepted")
+                self.assertTrue(started.wait(3))
+                self.assertFalse(reconciled.is_set())
+                snapshot = service.snapshot().result(3)
+                self.assertEqual(snapshot.drafts, ())
+                self.assertIsNone(snapshot.sent[0].gmail_message_id)
+            finally:
+                release.set()
+            self.assertTrue(reconciled.wait(3))
+            self.assertEqual(service.snapshot().result(3).sent[0].gmail_message_id, "101")
+        log = "\n".join(logged.output)
+        for stage in ("button_click", "action_submitted", "worker_start", "smtp_response", "cache_write_start", "sent_readback_start"):
+            self.assertIn(f"stage={stage}", log)
+        for value in (account, draft.to, draft.body, "fixture-password"):
+            self.assertNotIn(value, log)
+        smtp.send.assert_called_once()
 
     def test_invalid_recipient(self):
         result = validate_submission(Draft("draft", "", to="james.com"))
@@ -57,7 +110,7 @@ class ComposerAndStorageChecks(unittest.TestCase):
                 window.closed.connect(lambda: closed.append(True))
                 window.show()
                 window.send_button.click()
-                service.send_draft.assert_called_once_with(draft, None)
+                service.send_draft.assert_called_once_with(draft, None, trace=None, on_sent_reconciled=None)
                 self.assertTrue(window.isVisible())
                 result.set_result(SendResult(
                     submission=Submission(state, f"Gmail result: {state}."),

@@ -7,6 +7,7 @@ from PyQt6.QtCore import (
     QSize,
     Qt,
     QSignalBlocker,
+    QTimer,
     pyqtSignal,
 )
 from PyQt6.QtGui import QAction, QCloseEvent
@@ -203,6 +204,12 @@ class MailboxWindow(QMainWindow):
         )
         message_pane = self._pane("Messages", self.list_state, self.messages)
         reading_actions = self._reading_controls()
+        self.mailbox_action_status = self._plain_label("")
+        self.mailbox_action_status.hide()
+        self._mailbox_status_timer = QTimer(self)
+        self._mailbox_status_timer.setSingleShot(True)
+        self._mailbox_status_timer.setInterval(8000)
+        self._mailbox_status_timer.timeout.connect(lambda: self.show_mailbox_action_status(""))
         sender_info = () if demo else (self._sender_controls(),)
         reading_pane = self._pane(
             "Reading pane",
@@ -213,6 +220,7 @@ class MailboxWindow(QMainWindow):
             self.content_state,
             self.body,
             reading_actions,
+            self.mailbox_action_status,
         )
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
@@ -589,6 +597,14 @@ class MailboxWindow(QMainWindow):
     def show_action_status(self, text: str) -> None:
         self.action_status.setText(text)
         self.action_status.setVisible(bool(text))
+
+    def show_mailbox_action_status(self, text: str, *, briefly: bool = False) -> None:
+        self._mailbox_status_timer.stop()
+        self.mailbox_action_status.setText(text)
+        self.mailbox_action_status.setToolTip(text)
+        self.mailbox_action_status.setVisible(bool(text))
+        if briefly and text:
+            self._mailbox_status_timer.start()
 
     def show_spam_status(self, text: str) -> None:
         self.spam_status.setText(text)

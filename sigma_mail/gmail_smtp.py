@@ -9,6 +9,7 @@ from email import policy
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
+from .action_trace import smtp_call
 from .models import Draft, Submission
 from .validation import ParsedRecipients
 
@@ -22,8 +23,9 @@ class SMTPPreflightError(Exception):
 @contextmanager
 def gmail_session(account: str, password: str) -> Iterator[smtplib.SMTP_SSL]:
     try:
-        session = smtplib.SMTP_SSL(
-            "smtp.gmail.com", 465, timeout=15, context=ssl.create_default_context()
+        session = smtp_call(
+            "SMTP connect", smtplib.SMTP_SSL, "smtp.gmail.com", 465,
+            timeout=15, context=ssl.create_default_context(),
         )
     except ssl.SSLCertVerificationError:
         raise SMTPPreflightError("Could not verify Gmail's SMTP certificate.") from None
@@ -31,7 +33,7 @@ def gmail_session(account: str, password: str) -> Iterator[smtplib.SMTP_SSL]:
         raise SMTPPreflightError("Could not connect to Gmail SMTP.") from None
     try:
         try:
-            session.login(account, password)
+            smtp_call("LOGIN", session.login, account, password)
         except smtplib.SMTPAuthenticationError:
             raise SMTPPreflightError("Gmail rejected the SMTP app password.") from None
         except OSError:
@@ -83,24 +85,24 @@ def submit(
     session: smtplib.SMTP, account: str, addresses: tuple[str, ...], data: bytes
 ) -> Submission:
     try:
-        code, _ = session.mail(account)
+        code, _ = smtp_call("MAIL FROM", session.mail, account)
         if code != 250:
             return Submission("failed", f"Gmail rejected the sender (SMTP {code}).")
         for index, address in enumerate(addresses, 1):
-            code, _ = session.rcpt(address)
+            code, _ = smtp_call("RCPT TO", session.rcpt, address)
             if code not in (250, 251, 252):
                 return Submission(
                     "failed", f"Gmail rejected recipient {index} (SMTP {code})."
                 )
-        code, _ = session.docmd("DATA")
+        code, _ = smtp_call("DATA", session.docmd, "DATA")
         if code != 354:
             return Submission("failed", f"Gmail refused message data (SMTP {code}).")
     except OSError:
         return Submission("failed", "SMTP connection lost before sending message data.")
 
     try:
-        session.send(data)
-        code, _ = session.getreply()
+        smtp_call("transfer", session.send, data)
+        code, _ = smtp_call("final reply", session.getreply)
     except OSError:
         return Submission("uncertain", UNCERTAIN_MESSAGE)
     if code == 250:
